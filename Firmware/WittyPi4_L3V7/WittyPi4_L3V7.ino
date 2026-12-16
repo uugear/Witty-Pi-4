@@ -1,9 +1,12 @@
 /**
  * Firmware for WittyPi 4 L3V7
  * 
- * Revision: 7
+ * Revision: see FIRMWARE_REVISION
  */
- 
+
+#define FIRMWARE_ID        0x37
+#define FIRMWARE_REVISION  7
+
 #define SDA_PIN 2
 #define SDA_PORT PORTB
 #define SCL_PIN 0
@@ -44,7 +47,7 @@
 /*
  * read-only registers
  */
-#define I2C_ID                      0   // firmware id: 0x37 (Witty Pi 4 L3V7)
+#define I2C_ID                      0   // firmware id, see FIRMWARE_ID
 #define I2C_VOLTAGE_IN_I            1   // integer part for input voltage
 #define I2C_VOLTAGE_IN_D            2   // decimal part (x100) for input voltage
 #define I2C_VOLTAGE_OUT_I           3   // integer part for output voltage
@@ -266,10 +269,8 @@ void loop() {
 
 // initialize the registers and synchronize with EEPROM
 void initializeRegisters() {
-  // firmware id: 0x37 (Witty Pi 4 L3V7)
-  i2cReg[I2C_ID] = 0x37;  
-  
-  i2cReg[I2C_FW_REVISION] = 0x07;
+  i2cReg[I2C_ID] = FIRMWARE_ID;
+  i2cReg[I2C_FW_REVISION] = FIRMWARE_REVISION;
   
   i2cReg[I2C_CONF_ADDRESS] = 0x08;
 

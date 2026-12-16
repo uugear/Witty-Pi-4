@@ -1,9 +1,15 @@
 /**
- * Firmware for WittyPi 4
+ * Firmware for Witty Pi 4 and Witty Pi 4 Mini
  * 
- * Revision: 7
+ * Revision: see FIRMWARE_REVISION
  */
- 
+
+// When compiling in Arduino IDE, uncomment ONE of these lines (build.sh sets it automatically):
+// #define WP4_PRODUCT 1   // Witty Pi 4
+// #define WP4_PRODUCT 2   // Witty Pi 4 Mini
+#include "product.h"
+#define FIRMWARE_REVISION  7
+
 #define SDA_PIN 2
 #define SDA_PORT PORTB
 #define SCL_PIN 0
@@ -266,8 +272,8 @@ void loop() {
 
 // initialize the registers and synchronize with EEPROM
 void initializeRegisters() {
-  i2cReg[I2C_ID] = 0x26;
-  i2cReg[I2C_FW_REVISION] = 0x07;
+  i2cReg[I2C_ID] = FIRMWARE_ID;
+  i2cReg[I2C_FW_REVISION] = FIRMWARE_REVISION;
   
   i2cReg[I2C_CONF_ADDRESS] = 0x08;
 
