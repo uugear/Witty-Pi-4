@@ -1,12 +1,13 @@
 /**
- * Firmware for Witty Pi 4 and Witty Pi 4 Mini
- * 
+ * Firmware for Witty Pi 4, Witty Pi 4 Mini and Witty Pi 4 L3V7
+ *
  * Revision: see FIRMWARE_REVISION
  */
 
 // When compiling in Arduino IDE, uncomment ONE of these lines (build.sh sets it automatically):
 // #define WP4_PRODUCT 1   // Witty Pi 4
 // #define WP4_PRODUCT 2   // Witty Pi 4 Mini
+// #define WP4_PRODUCT 3   // Witty Pi 4 L3V7
 #include "product.h"
 #define FIRMWARE_REVISION  7
 
@@ -50,18 +51,19 @@
 /*
  * read-only registers
  */
-#define I2C_ID                      0   // firmware id
+#define I2C_ID                      0   // firmware id, see FIRMWARE_ID in product.h
 #define I2C_VOLTAGE_IN_I            1   // integer part for input voltage
 #define I2C_VOLTAGE_IN_D            2   // decimal part (x100) for input voltage
 #define I2C_VOLTAGE_OUT_I           3   // integer part for output voltage
 #define I2C_VOLTAGE_OUT_D           4   // decimal part (x100) for output voltage
 #define I2C_CURRENT_OUT_I           5   // integer part for output current
 #define I2C_CURRENT_OUT_D           6   // decimal part (x100) for output current
-#define I2C_POWER_MODE              7   // 1 if Witty Pi is powered via the DC input, 0 if direclty use 5V input
+#define I2C_POWER_MODE              7   // Witty Pi 4 / Mini: 1 if Witty Pi is powered via the DC input, 0 if direclty use 5V input
+                                        // Witty Pi 4 L3V7: 0 if Witty Pi is powered with USB-C 5V, 2 if Witty Pi is powered with 3.7V battery
 #define I2C_LV_SHUTDOWN             8   // 1 if system was shutdown by low voltage, otherwise 0
 #define I2C_ALARM1_TRIGGERED        9   // 1 if alarm1 (startup) has been triggered
 #define I2C_ALARM2_TRIGGERED        10  // 1 if alarm2 (shutdown) has been triggered
-#define I2C_ACTION_REASON           11  // the latest action reason: 1-alarm1; 2-alarm2; 3-click; 4-low voltage; 5-voltage restored; 6-over temperature; 7-below temperature; 8-alarm1 delayed; 10-power connected; 11-reboot; 12-guaranteed wake
+#define I2C_ACTION_REASON           11  // the latest action reason: 1-alarm1; 2-alarm2; 3-click; 4-low voltage; 5-voltage restored; 6-over temperature; 7-below temperature; 8-alarm1 delayed; 9-USB 5V connected (L3V7 only); 10-power connected; 11-reboot; 12-guaranteed wake
 #define I2C_FW_REVISION             12  // the firmware revision
 #define I2C_RFU_1                   13  // reserve for future usage
 #define I2C_RFU_2                   14  // reserve for future usage
@@ -76,7 +78,8 @@
 #define I2C_CONF_LOW_VOLTAGE        19  // low voltage threshold (x10), 255=disabled
 #define I2C_CONF_BLINK_LED          20  // how long the white LED should stay on (in ms), 0 if white LED should not blink.
 #define I2C_CONF_POWER_CUT_DELAY    21  // the delay (x10) before power cut: default=70 (7 sec)
-#define I2C_CONF_RECOVERY_VOLTAGE   22  // voltage (x10) that triggers recovery, 255=disabled
+#define I2C_CONF_RECOVERY_VOLTAGE   22  // Witty Pi 4 / Mini: voltage (x10) that triggers recovery, 255=disabled
+                                        // Witty Pi 4 L3V7: set to non-zero value to wake up RPi when USB 5V is connected, default=255
 #define I2C_CONF_DUMMY_LOAD         23  // how long the dummy load should be applied (in ms), 0 if dummy load is off.
 #define I2C_CONF_ADJ_VIN            24  // adjustment for measured Vin (x100), range from -127 to 127
 #define I2C_CONF_ADJ_VOUT           25  // adjustment for measured Vout (x100), range from -127 to 127
@@ -154,6 +157,7 @@
 #define REASON_OVER_TEMPERATURE   6
 #define REASON_BELOW_TEMPERATURE  7
 #define REASON_ALARM1_DELAYED     8
+#define REASON_USB_5V_CONNECTED   9   // Witty Pi 4 L3V7 only
 #define REASON_POWER_CONNECTED    10
 #define REASON_REBOOT             11
 #define REASON_GUARANTEED_WAKE    12
@@ -278,7 +282,11 @@ void initializeRegisters() {
   i2cReg[I2C_CONF_ADDRESS] = 0x08;
 
   i2cReg[I2C_CONF_PULSE_INTERVAL] = 4;
+#if IS_L3V7
+  i2cReg[I2C_CONF_LOW_VOLTAGE] = 31;
+#else
   i2cReg[I2C_CONF_LOW_VOLTAGE] = 255;
+#endif
   i2cReg[I2C_CONF_BLINK_LED] = 100;
   i2cReg[I2C_CONF_POWER_CUT_DELAY] = 70;
   i2cReg[I2C_CONF_RECOVERY_VOLTAGE] = 255;
@@ -367,6 +375,18 @@ void sleep() {
         guaranteedWakeCounter ++;
         if (guaranteedWakeCounter >= guaranteedWakeThreshold * ((i2cReg[I2C_CONF_GUARANTEED_WAKE] & 0x80) > 0 ? 86400 : 3600)) {
           float vin = updatePowerMode();
+#if IS_L3V7
+          if (i2cReg[I2C_POWER_MODE] == 0) {
+            guaranteedWake = true;  // USB 5V is connected, wake up the device
+          } else {
+            float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
+            if (vin > vlow) {
+              guaranteedWake = true; // battery voltage is higher than low-voltage threshold
+            } else {
+              guaranteedWakeCounter = 0; // battery voltage is too low, will try again later
+            }
+          }
+#else
           if (i2cReg[I2C_POWER_MODE] == 0) {
             guaranteedWake = true;
           } else {
@@ -377,6 +397,7 @@ void sleep() {
               guaranteedWakeCounter = 0; // input voltage is too low, will try again later
             }
           }
+#endif
         }
         if (guaranteedWake) {
           wakeupByWatchdog = false;
@@ -404,6 +425,16 @@ void sleep() {
           cutPower();
         }
 
+#if IS_L3V7
+        // update power mode, and wake up when USB 5V is connected
+        byte prevMode = i2cReg[I2C_POWER_MODE];
+        updatePowerMode();
+        if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] != 0 && prevMode == 2 && i2cReg[I2C_POWER_MODE] == 0) {
+          delay(i2cReg[I2C_CONF_DEFAULT_ON_DELAY] * 1000);
+          wakeupByWatchdog = false;       // recovery when USB 5V is connected
+          updateRegister(I2C_ACTION_REASON, REASON_USB_5V_CONNECTED);
+        }
+#else
         // update power mode and get input voltage
         float vin = updatePowerMode();
   
@@ -418,6 +449,7 @@ void sleep() {
             updateRegister(I2C_ACTION_REASON, REASON_VOLTAGE_RESTORE);
           }
         }
+#endif
       }
     }
   } while (wakeupByWatchdog);             // quit sleeping if wake up by button
@@ -444,7 +476,9 @@ void sleep() {
 void cutPower() {
   powerIsOn = false;
   digitalWrite(PIN_CTRL, 0);
-  turnOffFromTXD = false;
+#if !IS_L3V7
+  turnOffFromTXD = false;   // TODO: L3V7 firmware never clears this flag (known bug, kept as is)
+#endif
 }
 
 
@@ -496,15 +530,74 @@ float getAdjustValue(byte regId) {
 
 // update power mode according to input voltage, and return the input voltage
 float updatePowerMode() {
+#if IS_L3V7
+  float vin = turnOnAdcAndGetInputVoltage();
+  updateRegister(I2C_POWER_MODE, vin < 4.35f ? 2 : 0);
+  return vin;
+#else
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
   float vin = getAdcVoltageAtPin(PIN_VIN);
   ADCSRA = bk;  
   updateRegister(I2C_POWER_MODE, (vin > 5.25f) ? 1 : 0);
   return vin;
+#endif
 }
 
 
+#if IS_L3V7
+// if USB 5V is not connected, detect low voltage
+// return:  0 if detection is not performed
+//          1 if low voltage is detected
+//          2 if low voltage is not detected
+byte detectLowVoltage() {
+  lowVoltageCacheInteger = 0;
+  lowVoltageCacheDecimal = 0;
+  // do not detect low voltage too soon since power on
+  if (skipLowVoltageDetectCount < 180) {
+    return 0;
+  }
+  if (powerIsOn && systemIsUp 
+      && (i2cReg[I2C_POWER_MODE] != 0 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
+      && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
+      && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
+    float vin = getInputVoltage();
+    float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
+    if (vin < vlow) {  // input voltage is below the low voltage threshold
+      lowVoltageCacheInteger = i2cReg[I2C_VOLTAGE_IN_I];
+      lowVoltageCacheDecimal = i2cReg[I2C_VOLTAGE_IN_D];
+      updateRegister(I2C_LV_SHUTDOWN, 1);
+      updateRegister(I2C_ACTION_REASON, REASON_LOW_VOLTAGE);
+      emulateButtonClick();
+      return 1;
+    }
+    return 2;
+  } else {
+    return 0;
+  }
+}
+
+
+// get input voltage, will return cached low voltage values if that exists
+float getInputVoltage() {
+  if (lowVoltageCacheInteger == 0 && lowVoltageCacheDecimal == 0) {
+    float v = getInputVoltageWithoutUpdateReg();
+    updateRegister(I2C_VOLTAGE_IN_I, getIntegerPart(v));
+    updateRegister(I2C_VOLTAGE_IN_D, getDecimalPart(v));
+    return v;
+  } else {
+    return (float)lowVoltageCacheInteger + ((float)lowVoltageCacheDecimal) / 100;
+  }
+}
+
+
+// get input voltage, without caching and do not update the register
+float getInputVoltageWithoutUpdateReg() {
+  float v = getAdcVoltageAtPin(PIN_VIN);
+  v += getAdjustValue(I2C_CONF_ADJ_VIN);
+  return v;
+}
+#else
 // get input voltage
 float getInputVoltage() {
   if (lowVoltageCacheInteger == 0) {
@@ -517,6 +610,7 @@ float getInputVoltage() {
     return (float)lowVoltageCacheInteger + ((float)lowVoltageCacheDecimal) / 100;
   }
 }
+#endif
 
 
 // get output voltage
@@ -677,11 +771,24 @@ ISR (WDT_vect) {
     ledOff();
   }
 
+#if IS_L3V7
+  // update power mode
+  if (powerIsOn) {
+    updatePowerMode();
+  }
+
+  // detect low voltage
+  if (skipLowVoltageDetectCount < 255) {
+    skipLowVoltageDetectCount ++;
+  }
+  detectLowVoltage();
+#else
   // process low voltage
   if (skipLowVoltageDetectCount < 255) {
     skipLowVoltageDetectCount ++;
   }
   processLowVoltageIfNeeded();
+#endif
 
   // handle temperature related actions
   handleTemperatureActtonsIfNeeded();
@@ -819,7 +926,11 @@ void emulateButtonClick() {
 float turnOnAdcAndGetInputVoltage() {
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
+#if IS_L3V7
+  float vin = getInputVoltageWithoutUpdateReg();
+#else
   float vin = getInputVoltage();
+#endif
   ADCSRA = bk;
   return vin;
 }
@@ -833,12 +944,18 @@ boolean canTriggerAlarm() {
   float vin = turnOnAdcAndGetInputVoltage();
   float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
   if (i2cReg[I2C_LV_SHUTDOWN] == 1) {
+#if IS_L3V7
+    if (vin > vlow) {
+      return true;
+    }
+#else
     if (vin > vlow) {
       float vrec = ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
       if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255 || vin > vrec) {
         return true;
       }
     }
+#endif
   } else {
     if (vin > vlow || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255) {
       return true;
@@ -956,6 +1073,7 @@ void handleTemperatureActtonsIfNeeded() {
 }
 
 
+#if !IS_L3V7
 // process low voltage
 void processLowVoltageIfNeeded() {
   lowVoltageCacheInteger = 0;
@@ -981,6 +1099,7 @@ void processLowVoltageIfNeeded() {
     }
   }
 }
+#endif
 
 
 // turn off Raspberry Pi only if it is on

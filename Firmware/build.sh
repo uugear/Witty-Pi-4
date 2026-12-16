@@ -67,7 +67,7 @@ build() {  # $1 = sketch folder, $2 = extra compiler flags, $3 = board name
 rm -f "$OUT"/*.hex
 build WittyPi4      "-DWP4_PRODUCT=1" WittyPi4;       WP4_HEX=$BUILT_HEX
 build WittyPi4      "-DWP4_PRODUCT=2" WittyPi4_Mini;  MINI_HEX=$BUILT_HEX
-build WittyPi4_L3V7 ""                WittyPi4_L3V7
+build WittyPi4      "-DWP4_PRODUCT=3" WittyPi4_L3V7
 
 # Witty Pi 4 and Mini share one source: only the firmware ID may differ
 python3 - "$WP4_HEX" "$MINI_HEX" <<'EOF'

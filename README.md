@@ -27,9 +27,9 @@ Pre-compiled firmware for all boards is available on the [Releases](https://gith
 |---|---|---|---|
 | Witty Pi 4 | 0x26 | `Firmware/WittyPi4` | `WP4_PRODUCT` = 1 |
 | Witty Pi 4 Mini | 0x36 | `Firmware/WittyPi4` | `WP4_PRODUCT` = 2 |
-| Witty Pi 4 L3V7 | 0x37 | `Firmware/WittyPi4_L3V7` | (not needed) |
+| Witty Pi 4 L3V7 | 0x37 | `Firmware/WittyPi4` | `WP4_PRODUCT` = 3 |
 
-Witty Pi 4 and Witty Pi 4 Mini share the same source code; the firmware ID is selected at compile time with `WP4_PRODUCT`. The firmware revision is defined by `FIRMWARE_REVISION` in each sketch.
+All three boards share the same source code; the board is selected at compile time with `WP4_PRODUCT`. The firmware revision is defined by `FIRMWARE_REVISION` in `WittyPi4.ino`.
 
 #### Compile in Arduino IDE
 
@@ -38,9 +38,7 @@ Witty Pi 4 and Witty Pi 4 Mini share the same source code; the firmware ID is se
 
    ![](https://github.com/uugear/Witty-Pi-4/raw/main/Firmware/WittyPi4_Arduino_Settings.png)
 
-3. Open the sketch for your board:
-   - Witty Pi 4 or Witty Pi 4 Mini: open `Firmware/WittyPi4/WittyPi4.ino` and uncomment **one** of the `#define WP4_PRODUCT` lines near the top of the file. Compilation stops with an error if no product is selected.
-   - Witty Pi 4 L3V7: open `Firmware/WittyPi4_L3V7/WittyPi4_L3V7.ino`.
+3. Open `Firmware/WittyPi4/WittyPi4.ino` and uncomment the `#define WP4_PRODUCT` line for your board near the top of the file (only **one** of them). Compilation stops with an error if no product is selected.
 4. Compile the firmware from menu Sketch -> Verify/Compile.
 
 #### Compile with build.sh (macOS / Linux)
