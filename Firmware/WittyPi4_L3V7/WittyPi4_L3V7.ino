@@ -1,5 +1,5 @@
 /**
- * Firmware for WittyPi 4 L3V7
+ * Firmware for Witty Pi 4 L3V7
  * 
  * Revision: see FIRMWARE_REVISION
  */
@@ -47,7 +47,7 @@
 /*
  * read-only registers
  */
-#define I2C_ID                      0   // firmware id, see FIRMWARE_ID
+#define I2C_ID                      0   // firmware id: 0x37 (Witty Pi 4 L3V7)
 #define I2C_VOLTAGE_IN_I            1   // integer part for input voltage
 #define I2C_VOLTAGE_IN_D            2   // decimal part (x100) for input voltage
 #define I2C_VOLTAGE_OUT_I           3   // integer part for output voltage
