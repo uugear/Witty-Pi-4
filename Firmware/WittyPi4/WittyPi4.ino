@@ -82,9 +82,9 @@
 #define I2C_ALARM2_TRIGGERED        10  // 1 if alarm2 (shutdown) has been triggered
 #define I2C_ACTION_REASON           11  // the latest action reason: 1-alarm1; 2-alarm2; 3-click; 4-low voltage; 5-voltage restored; 6-over temperature; 7-below temperature; 8-alarm1 delayed; 9-USB 5V connected (L3V7 only); 10-power connected; 11-reboot; 12-guaranteed wake
 #define I2C_FW_REVISION             12  // the firmware revision
-#define I2C_RFU_1                   13  // reserve for future usage
-#define I2C_RFU_2                   14  // reserve for future usage
-#define I2C_RFU_3                   15  // reserve for future usage
+#define I2C_RESET_FLAGS             13  // MCUSR at the latest MCU start-up: bit0-power-on; bit1-external reset; bit2-brown-out; bit3-watchdog
+#define I2C_POWER_CUT_REASON        14  // reason for the latest power cut: 1-MCU start-up; 2-shutdown completed; 3-forced by long press
+#define I2C_START_COUNT             15  // number of MCU start-ups (any reset), saved to EEPROM, wraps around after 254
 
 /*
  * readable/writable registers
@@ -179,6 +179,13 @@
 #define REASON_REBOOT             11
 #define REASON_GUARANTEED_WAKE    12
 
+/**
+ * Reason for latest power cut (used by I2C_POWER_CUT_REASON register, not saved to EEPROM)
+ */
+#define CUT_REASON_STARTUP        1   // power is cut when MCU starts (after any reset)
+#define CUT_REASON_SHUTDOWN       2   // power is cut after the shutdown process completed
+#define CUT_REASON_FORCED         3   // power is cut because button is pressed and held
+
 
 volatile byte i2cReg[I2C_REG_COUNT];
 
@@ -230,6 +237,10 @@ SoftWireMaster softWireMaster;  // software I2C master
 
 
 void setup() {
+  // save and clear the reset flags, before anything else
+  byte resetFlags = MCUSR;
+  MCUSR = 0;
+
   // initialize software I2C master
   softWireMaster.begin();
 
@@ -247,6 +258,9 @@ void setup() {
 
   // initlize registers
   initializeRegisters();
+  i2cReg[I2C_RESET_FLAGS] = resetFlags;
+  i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_STARTUP;
+  updateRegister(I2C_START_COUNT, (i2cReg[I2C_START_COUNT] >= 254) ? 0 : i2cReg[I2C_START_COUNT] + 1);
 
   // i2c initialization
   TinyWireS.begin((i2cReg[I2C_CONF_ADDRESS] <= 0x07 || i2cReg[I2C_CONF_ADDRESS] >= 0x78) ? 0x08 : i2cReg[I2C_CONF_ADDRESS]);
@@ -909,6 +923,7 @@ ISR (TIM1_OVF_vect) {
         updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
         ledOn();
       } else {  // cut the power and enter sleep
+        i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_SHUTDOWN;
         cutPower();
         sleep();
       }
@@ -1174,6 +1189,7 @@ long getTimestamp(byte date, byte hours, byte minutes, byte seconds) {
 void forcePowerCutIfNeeded() {
  if (buttonPressed && !(PINB & _BV(BIT_BUTTON))) {
     systemIsUp = false;
+    i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_FORCED;
     cutPower();
     sleep();
   }
