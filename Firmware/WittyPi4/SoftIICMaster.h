@@ -85,10 +85,6 @@ bool __attribute__ ((noinline)) i2c_init_(void) __attribute__ ((used));
 // Return: true if the slave replies with an "acknowledge", false otherwise
 bool __attribute__ ((noinline)) i2c_start_(uint8_t addr) __attribute__ ((used));
 
-// Similar to start function, but wait for an ACK! Be careful, this can
-// result in an infinite loop!
-void  __attribute__ ((noinline)) i2c_start_wait_(uint8_t addr) __attribute__ ((used));
-
 // Repeated start function: After having claimed the bus with a start condition,
 // you can address another or the same chip again without an intervening
 // stop condition.
@@ -325,33 +321,6 @@ bool  i2c_rep_start_(uint8_t addr)
      : : [SCLDDR] "I"  (SCL_DDR), [SCLPIN] "I" (SCL_PIN),[SCLIN] "I" (SCL_IN),
          [SDADDR] "I"  (SDA_DDR), [SDAPIN] "I" (SDA_PIN));
   return true; // just to fool the compiler
-}
-
-void  i2c_start_wait_(uint8_t addr)
-{
- __asm__ __volatile__
-   (
-    " push  r24                     ;save original parameter \n\t"
-    "_Li2c_start_wait1_: \n\t"
-    " pop       r24                     ;restore original parameter\n\t"
-    " push      r24                     ;and save again \n\t"
-#if I2C_NOINTERRUPT
-    " cli                               ;disable interrupts \n\t"
-#endif
-    " sbis     %[SCLIN],%[SCLPIN]      ;check for clock stretching slave\n\t"
-    " rcall    ass_i2c_wait_scl_high_   ;wait until SCL=H\n\t"
-    " sbi   %[SDADDR],%[SDAPIN] ;force SDA low \n\t"
-    " rcall   ass_i2c_delay_half_  ;delay T/2 \n\t"
-    " rcall   ass_i2c_write_         ;write address \n\t"
-    " tst r24           ;if device not busy -> done \n\t"
-    " brne  _Li2c_start_wait_done_ \n\t"
-    " rcall ass_i2c_stop_          ;terminate write & enable IRQ \n\t"
-    " rjmp  _Li2c_start_wait1_ ;device busy, poll ack again \n\t"
-    "_Li2c_start_wait_done_: \n\t"
-    " pop       __tmp_reg__             ;pop off orig argument \n\t"
-    " ret "
-    : : [SDADDR] "I"  (SDA_DDR), [SDAPIN] "I" (SDA_PIN),
-      [SCLIN] "I" (SCL_IN),[SCLPIN] "I" (SCL_PIN));
 }
 
 void  i2c_stop_(void)

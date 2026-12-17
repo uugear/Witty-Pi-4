@@ -9,7 +9,7 @@
 // #define WP4_PRODUCT 2   // Witty Pi 4 Mini
 // #define WP4_PRODUCT 3   // Witty Pi 4 L3V7
 #include "product.h"
-#define FIRMWARE_REVISION  7
+#define FIRMWARE_REVISION  8
 
 #define SDA_PIN 2
 #define SDA_PORT PORTB
@@ -22,20 +22,37 @@
 #include <avr/sleep.h>
 #include <EEPROM.h>
 
-#define PIN_SYS_UP                0   // pin to listen to SYS_UP
-#define PIN_LED                   0   // pin to drive white LED
-#define PIN_BUTTON                1   // pin to button
-#define PIN_CTRL                  3   // pin to control output
-#define PIN_TX_UP                 5   // pin to listen to Raspberry Pi's TXD
+/*
+ * Pin assignment (Arduino pin numbers follow ATTinyCore's "old" pin mapping)
+ *
+ *   Arduino pin  Port pin  Function
+ *   0            PB0       listen to SYS_UP / drive white LED
+ *   1            PB1       button
+ *   2            PB2       SDA for internal I2C (ATtiny841 as master, see SDA_PIN)
+ *   3            PA7       CTRL, controls the 5V output
+ *   4            PA6       SDA for I2C (ATtiny841 as slave)
+ *   5            PA5       listen to Raspberry Pi's TXD
+ *   6            PA4       SCL for I2C (ATtiny841 as slave)
+ *   7 (A3)       PA3       ADC3, VK
+ *   8 (A2)       PA2       ADC2, VOUT
+ *   9 (A1)       PA1       ADC1, VIN
+ *   10           PA0       SCL for internal I2C (ATtiny841 as master, see SCL_PIN)
+ *
+ * Digital pins are accessed directly with the PINx/DDRx/PORTx/PUEx registers,
+ * instead of pinMode()/digitalWrite()/digitalRead(), to save flash memory.
+ * On ATtiny841 the pull-up resistors are enabled with PUEA/PUEB, not with PORTx.
+ */
+#define BIT_SYS_UP                0   // PB0: listen to SYS_UP
+#define BIT_LED                   0   // PB0: drive white LED
+#define BIT_BUTTON                1   // PB1: button
+#define BIT_CTRL                  7   // PA7: control output
+#define BIT_TX_UP                 5   // PA5: listen to Raspberry Pi's TXD
+#define BIT_SDA                   6   // PA6: SDA for I2C (ATtiny841 as slave)
+#define BIT_SCL                   4   // PA4: SCL for I2C (ATtiny841 as slave)
+
 #define PIN_VIN                   A1  // pin to ADC1
 #define PIN_VOUT                  A2  // pin to ADC2
 #define PIN_VK                    A3  // pin to ADC3
-
-#define PIN_SDA                   4   // pin to SDA for I2C (ATtiny841 as slave)
-#define PIN_SCL                   6   // pin to SCL for I2C (ATtiny841 as slave)
-
-#define PIN_I_SDA                 2   // pin to SDA for internal I2C (ATtiny841 as master)
-#define PIN_I_SCL                 10  // pin to SCL for internal I2C (ATtiny841 as master)
 
 #define ADDRESS_LM75B           0x48  // LM75B address in internal I2C bus
 #define ADDRESS_RTC             0x51  // PCF85063 address in internal I2C bus
@@ -217,15 +234,12 @@ void setup() {
   softWireMaster.begin();
 
   // initialize pin states and make sure power is cut
-  pinMode(PIN_SYS_UP, INPUT);
-  pinMode(PIN_BUTTON, INPUT_PULLUP);
-  pinMode(PIN_CTRL, OUTPUT);
-  pinMode(PIN_TX_UP, INPUT);
-  pinMode(PIN_VIN, INPUT);
-  pinMode(PIN_VOUT, INPUT);
-  pinMode(PIN_VK, INPUT);
-  pinMode(PIN_SDA, INPUT_PULLUP);
-  pinMode(PIN_SCL, INPUT_PULLUP);
+  // (SYS_UP, TX_UP, VIN, VOUT and VK stay as after reset: input without pull-up)
+  PORTB |= _BV(BIT_BUTTON);                 // button: input with pull-up
+  PUEB |= _BV(BIT_BUTTON);
+  DDRA |= _BV(BIT_CTRL);                    // CTRL: output
+  PORTA |= _BV(BIT_SDA) | _BV(BIT_SCL);     // SDA and SCL: input with pull-up
+  PUEA |= _BV(BIT_SDA) | _BV(BIT_SCL);
   cutPower();
 
   // use internal 1.1V reference
@@ -420,7 +434,7 @@ void sleep() {
         // dummy load
         if (i2cReg[I2C_CONF_DUMMY_LOAD] > 0) {
           byte ms = i2cReg[I2C_CONF_DUMMY_LOAD];
-          digitalWrite(PIN_CTRL, 1);
+          PORTA |= _BV(BIT_CTRL);
           delay(ms);
           cutPower();
         }
@@ -475,7 +489,7 @@ void sleep() {
 // cut 5V output on GPIO header 
 void cutPower() {
   powerIsOn = false;
-  digitalWrite(PIN_CTRL, 0);
+  PORTA &= ~_BV(BIT_CTRL);
 #if !IS_L3V7
   turnOffFromTXD = false;   // TODO: L3V7 firmware never clears this flag (known bug, kept as is)
 #endif
@@ -488,7 +502,7 @@ void powerOn() {
   skipTempShutdownCount = 0;
   guaranteedWakeCounter = 0;
   skipLowVoltageDetectCount = 0;
-  digitalWrite(PIN_CTRL, 1);
+  PORTA |= _BV(BIT_CTRL);
   updatePowerMode();
 }
 
@@ -496,16 +510,16 @@ void powerOn() {
 // turn on white LED
 void ledOn() {
   ledIsOn = true;
-  pinMode(PIN_LED, OUTPUT);
-  digitalWrite(PIN_LED, 1);
+  DDRB |= _BV(BIT_LED);                     // output
+  PORTB |= _BV(BIT_LED);                    // high
   ledUpTime = 0;
 }
 
 
 // turn off white LED
 void ledOff() {
-  digitalWrite(PIN_LED, 0);
-  pinMode(PIN_LED, INPUT);
+  PORTB &= ~_BV(BIT_LED);                   // low
+  DDRB &= ~_BV(BIT_LED);                    // input, without pull-up
   ledIsOn = false;
 }
 
@@ -813,7 +827,7 @@ ISR (WDT_vect) {
 
 // pin state change interrupt routine for PCINT0_vect (PCINT0~7) 
 ISR (PCINT0_vect) {
-  if (digitalRead(PIN_TX_UP) == 1) {
+  if (PINA & _BV(BIT_TX_UP)) {
     if (!listenToTxd) {
       // start listen to TXD pin;
       listenToTxd = true;
@@ -833,14 +847,15 @@ ISR (PCINT0_vect) {
 
 // pin state change interrupt routine for PCINT1_vect (PCINT8~15)
 ISR (PCINT1_vect) {
-  byte button = digitalRead(PIN_BUTTON);
-  byte systemUp = digitalRead(PIN_SYS_UP);
+  byte button = (PINB & _BV(BIT_BUTTON)) ? 1 : 0;
+  byte systemUp = (PINB & _BV(BIT_SYS_UP)) ? 1 : 0;
 
   if (button != lastButton) {
     if (button == 0) {   // button is pressed, PCINT9
-      // restore from emulated button clicking
-      digitalWrite(PIN_BUTTON, 1);
-      pinMode(PIN_BUTTON, INPUT_PULLUP);
+      // restore from emulated button clicking: input with pull-up
+      PORTB |= _BV(BIT_BUTTON);
+      DDRB &= ~_BV(BIT_BUTTON);
+      PUEB |= _BV(BIT_BUTTON);
       
       // turn on the white LED
       ledOn();
@@ -889,7 +904,7 @@ ISR (TIM1_OVF_vect) {
     TCNT1 = getPowerCutPreloadTimer(true);
     forcePowerCutIfNeeded();
     if (turningOff) {
-      if (turnOffFromTXD && digitalRead(PIN_TX_UP) == 1) {  // if it is rebooting
+      if (turnOffFromTXD && (PINA & _BV(BIT_TX_UP))) {  // if it is rebooting
         turningOff = false;
         updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
         ledOn();
@@ -917,8 +932,9 @@ void updateRegister(byte index, byte value) {
 // emulate button clicking
 void emulateButtonClick() {
   isButtonClickEmulated = true;
-  pinMode(PIN_BUTTON, OUTPUT);
-  digitalWrite(PIN_BUTTON, 0);
+  PUEB &= ~_BV(BIT_BUTTON);                 // output low
+  DDRB |= _BV(BIT_BUTTON);
+  PORTB &= ~_BV(BIT_BUTTON);
 }
 
 
@@ -1156,7 +1172,7 @@ long getTimestamp(byte date, byte hours, byte minutes, byte seconds) {
 
 // force power cut, if button is pressed and hold for a few seconds
 void forcePowerCutIfNeeded() {
- if (buttonPressed && digitalRead(PIN_BUTTON) == 0) {
+ if (buttonPressed && !(PINB & _BV(BIT_BUTTON))) {
     systemIsUp = false;
     cutPower();
     sleep();
