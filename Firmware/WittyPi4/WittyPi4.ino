@@ -54,6 +54,23 @@
 #define PIN_VOUT                  A2  // pin to ADC2
 #define PIN_VK                    A3  // pin to ADC3
 
+/*
+ * Voltages and current are calculated with integers only, so the floating-point library is not needed.
+ *
+ * The ADC uses the internal 1.1V reference. VIN and VOUT are measured through 1/57 voltage dividers,
+ * VK is measured directly:
+ *   1 LSB at VIN or VOUT = 57 * 1.1V / 1023 = 190/31 x 10mV
+ *   1 LSB at VK          = 1.1V / 1023
+ * Values are calculated in 10mV (or 10mA) and rounded down. The calibration registers (I2C_CONF_ADJ_xxx)
+ * are signed values in the same unit.
+ *
+ * Input voltages are compared as "voltage codes":
+ *   code = 2 * floor(V / 10mV), plus 1 if V is not a multiple of 10mV
+ * Comparing a code with VCODE(n) gives exactly the same result as comparing V with n x 10mV,
+ * for any of <, <=, > and >=.
+ */
+#define VCODE(cv) (2 * (int)(cv))
+
 #define ADDRESS_LM75B           0x48  // LM75B address in internal I2C bus
 #define ADDRESS_RTC             0x51  // PCF85063 address in internal I2C bus
 
@@ -402,13 +419,12 @@ void sleep() {
       if (guaranteedWakeThreshold > 0) {
         guaranteedWakeCounter ++;
         if (guaranteedWakeCounter >= guaranteedWakeThreshold * ((i2cReg[I2C_CONF_GUARANTEED_WAKE] & 0x80) > 0 ? 86400 : 3600)) {
-          float vin = updatePowerMode();
+          int vin = updatePowerMode();
 #if IS_L3V7
           if (i2cReg[I2C_POWER_MODE] == 0) {
             guaranteedWake = true;  // USB 5V is connected, wake up the device
           } else {
-            float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
-            if (vin > vlow) {
+            if (vin > VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {
               guaranteedWake = true; // battery voltage is higher than low-voltage threshold
             } else {
               guaranteedWakeCounter = 0; // battery voltage is too low, will try again later
@@ -418,7 +434,7 @@ void sleep() {
           if (i2cReg[I2C_POWER_MODE] == 0) {
             guaranteedWake = true;
           } else {
-            float vrec = (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255) ? 0.0f : ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
+            int vrec = (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255) ? 0 : VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10);
             if (vin >= vrec) {
               guaranteedWake = true;
             } else {
@@ -464,15 +480,14 @@ void sleep() {
         }
 #else
         // update power mode and get input voltage
-        float vin = updatePowerMode();
+        int vin = updatePowerMode();
   
         // check input voltage if shutdown because of low voltage, and recovery voltage has been set
         // will skip checking I2C_LV_SHUTDOWN if I2C_CONF_LOW_VOLTAGE is set to 0xFF
         if ((i2cReg[I2C_POWER_MODE] == 1 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1) 
             && (i2cReg[I2C_LV_SHUTDOWN] == 1 || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1) 
             && i2cReg[I2C_CONF_RECOVERY_VOLTAGE] != 255) {
-          float vrec = ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
-          if (vin >= vrec) {
+          if (vin >= VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10)) {
             wakeupByWatchdog = false;       // recovery from low voltage shutdown
             updateRegister(I2C_ACTION_REASON, REASON_VOLTAGE_RESTORE);
           }
@@ -538,36 +553,40 @@ void ledOff() {
 }
 
 
-// get voltage at specific pin
-float getAdcVoltageAtPin(byte pin) {
-  return 0.061290322580645 * analogRead(pin);    // 57*1.1/1023~=0.06129
+// get input voltage (as a voltage code), without calibration
+int getRawInputVoltage() {
+  unsigned int adc = analogRead(PIN_VIN);
+  unsigned int x = adc * 4;   // adc * 190/31 = adc * 6 + adc * 4/31
+  return VCODE(adc * 6 + x / 31) + (x % 31 != 0);
 }
 
 
-// get voltage at cathode
-float getCathVoltage() {
-  return 0.001075268817204 * analogRead(PIN_VK);   // 1.1/1023~=0.001075  
+// get actual adjust value (in 10mV or 10mA) for given register
+char getAdjustValue(byte regId) {
+  return (char)i2cReg[regId];
 }
 
 
-// get actual adjust value for given register
-float getAdjustValue(byte regId) {
-  return (float)((char)i2cReg[regId]) / 100.0f;
+// write a value (in 10mV or 10mA) to the integer part and decimal part registers, negative value is written as 0
+void updateValueRegisters(byte index, int value) {
+  unsigned int v = (value < 0) ? 0 : value;
+  updateRegister(index, v / 100);
+  updateRegister(index + 1, v % 100);
 }
 
 
-// update power mode according to input voltage, and return the input voltage
-float updatePowerMode() {
+// update power mode according to input voltage, and return the input voltage (as a voltage code)
+int updatePowerMode() {
 #if IS_L3V7
-  float vin = turnOnAdcAndGetInputVoltage();
-  updateRegister(I2C_POWER_MODE, vin < 4.35f ? 2 : 0);
+  int vin = turnOnAdcAndGetInputVoltage();
+  updateRegister(I2C_POWER_MODE, vin < VCODE(435) ? 2 : 0);   // below 4.35V
   return vin;
 #else
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
-  float vin = getAdcVoltageAtPin(PIN_VIN);
+  int vin = getRawInputVoltage();   // without calibration
   ADCSRA = bk;  
-  updateRegister(I2C_POWER_MODE, (vin > 5.25f) ? 1 : 0);
+  updateRegister(I2C_POWER_MODE, (vin > VCODE(525)) ? 1 : 0);  // above 5.25V
   return vin;
 #endif
 }
@@ -589,9 +608,8 @@ byte detectLowVoltage() {
       && (i2cReg[I2C_POWER_MODE] != 0 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
       && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
       && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
-    float vin = getInputVoltage();
-    float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
-    if (vin < vlow) {  // input voltage is below the low voltage threshold
+    int vin = getInputVoltage();
+    if (vin < VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {  // input voltage is below the low voltage threshold
       lowVoltageCacheInteger = i2cReg[I2C_VOLTAGE_IN_I];
       lowVoltageCacheDecimal = i2cReg[I2C_VOLTAGE_IN_D];
       updateRegister(I2C_LV_SHUTDOWN, 1);
@@ -606,77 +624,59 @@ byte detectLowVoltage() {
 }
 
 
-// get input voltage, will return cached low voltage values if that exists
-float getInputVoltage() {
+// get input voltage (as a voltage code), will return cached low voltage values if that exists
+int getInputVoltage() {
   if (lowVoltageCacheInteger == 0 && lowVoltageCacheDecimal == 0) {
-    float v = getInputVoltageWithoutUpdateReg();
-    updateRegister(I2C_VOLTAGE_IN_I, getIntegerPart(v));
-    updateRegister(I2C_VOLTAGE_IN_D, getDecimalPart(v));
+    int v = getInputVoltageWithoutUpdateReg();
+    updateValueRegisters(I2C_VOLTAGE_IN_I, v >> 1);   // code / 2 = value in 10mV, rounded down
     return v;
   } else {
-    return (float)lowVoltageCacheInteger + ((float)lowVoltageCacheDecimal) / 100;
+    return VCODE(lowVoltageCacheInteger * 100 + lowVoltageCacheDecimal);
   }
 }
 
 
-// get input voltage, without caching and do not update the register
-float getInputVoltageWithoutUpdateReg() {
-  float v = getAdcVoltageAtPin(PIN_VIN);
-  v += getAdjustValue(I2C_CONF_ADJ_VIN);
-  return v;
+// get input voltage (as a voltage code), without caching and do not update the register
+int getInputVoltageWithoutUpdateReg() {
+  return getRawInputVoltage() + VCODE(getAdjustValue(I2C_CONF_ADJ_VIN));
 }
 #else
-// get input voltage
-float getInputVoltage() {
+// get input voltage (as a voltage code), will return cached low voltage values if that exists
+int getInputVoltage() {
   if (lowVoltageCacheInteger == 0) {
-    float v = getAdcVoltageAtPin(PIN_VIN);
-    v += getAdjustValue(I2C_CONF_ADJ_VIN);
-    updateRegister(I2C_VOLTAGE_IN_I, getIntegerPart(v));
-    updateRegister(I2C_VOLTAGE_IN_D, getDecimalPart(v));
+    int v = getRawInputVoltage() + VCODE(getAdjustValue(I2C_CONF_ADJ_VIN));
+    updateValueRegisters(I2C_VOLTAGE_IN_I, v >> 1);   // code / 2 = value in 10mV, rounded down
     return v;
   } else {
-    return (float)lowVoltageCacheInteger + ((float)lowVoltageCacheDecimal) / 100;
+    return VCODE(lowVoltageCacheInteger * 100 + lowVoltageCacheDecimal);
   }
 }
 #endif
 
 
-// get output voltage
-float getOutputVoltage() {
-  float v = getAdcVoltageAtPin(PIN_VOUT);
-  float vk = getCathVoltage();
-  v = v - vk + getAdjustValue(I2C_CONF_ADJ_VOUT);
-  updateRegister(I2C_VOLTAGE_OUT_I, getIntegerPart(v));
-  updateRegister(I2C_VOLTAGE_OUT_D, getDecimalPart(v));
-  return v;
+// get output voltage and update the registers
+// Vout = VOUT - VK, in 10mV: adcVout * 190/31 - adcVk * 110/1023 = adcVout * 6 + (adcVout * 12 - adcVk * 10) / 93
+void getOutputVoltage() {
+  unsigned int vout = analogRead(PIN_VOUT);
+  unsigned int vk = analogRead(PIN_VK);
+  // adding 10323 (= 93 * 111) keeps the dividend positive, so the division rounds down
+  int v = vout * 6 + (vout * 12 + 10323 - vk * 10) / 93 - 111 + getAdjustValue(I2C_CONF_ADJ_VOUT);
+  updateValueRegisters(I2C_VOLTAGE_OUT_I, v);
 }
 
 
-// get output current
-float getOutputCurrent() {
-  float v = getCathVoltage();
-  float i = v / 0.05 + getAdjustValue(I2C_CONF_ADJ_IOUT);
-  updateRegister(I2C_CURRENT_OUT_I, getIntegerPart(i));
-  updateRegister(I2C_CURRENT_OUT_D, getDecimalPart(i));
-  return i;
+// get output current and update the registers
+// Iout = VK / 0.05ohm, in 10mA: adcVk * 1.1/1023 / 0.05 * 100 = adcVk * 200/93 = adcVk * 2 + adcVk * 14/93
+void getOutputCurrent() {
+  unsigned int vk = analogRead(PIN_VK);
+  int i = vk * 2 + vk * 14 / 93 + getAdjustValue(I2C_CONF_ADJ_IOUT);
+  updateValueRegisters(I2C_CURRENT_OUT_I, i);
 }
 
 
 // get temperature
 char getTemperature() {
   return readFromDevice(ADDRESS_LM75B, I2C_LM75B_TEMPERATURE - I2C_LM75B_TEMPERATURE);
-}
-
-
-// get integer part of given number
-byte getIntegerPart(float v) {
-  return (byte)v;  
-}
-
-
-// get decimal part of given number
-byte getDecimalPart(float v) {
-  return (byte)((v - getIntegerPart(v)) * 100);
 }
 
 
@@ -750,7 +750,6 @@ void receiveEvent(int count) {
 
 // i2c master requests data from this device (master reads from this device)
 void requestEvent() {
-  float v = 0.0;
   switch (i2cIndex) {
     case I2C_VOLTAGE_IN_I:
       getInputVoltage();
@@ -953,14 +952,14 @@ void emulateButtonClick() {
 }
 
 
-// temporarily turn on ADC to get input voltage 
-float turnOnAdcAndGetInputVoltage() {
+// temporarily turn on ADC to get input voltage (as a voltage code)
+int turnOnAdcAndGetInputVoltage() {
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
 #if IS_L3V7
-  float vin = getInputVoltageWithoutUpdateReg();
+  int vin = getInputVoltageWithoutUpdateReg();
 #else
-  float vin = getInputVoltage();
+  int vin = getInputVoltage();
 #endif
   ADCSRA = bk;
   return vin;
@@ -972,8 +971,8 @@ boolean canTriggerAlarm() {
   if (powerIsOn || i2cReg[I2C_POWER_MODE] == 0) {
     return true;
   }
-  float vin = turnOnAdcAndGetInputVoltage();
-  float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
+  int vin = turnOnAdcAndGetInputVoltage();
+  int vlow = VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10);
   if (i2cReg[I2C_LV_SHUTDOWN] == 1) {
 #if IS_L3V7
     if (vin > vlow) {
@@ -981,7 +980,7 @@ boolean canTriggerAlarm() {
     }
 #else
     if (vin > vlow) {
-      float vrec = ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
+      int vrec = VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10);
       if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255 || vin > vrec) {
         return true;
       }
@@ -1117,9 +1116,8 @@ void processLowVoltageIfNeeded() {
       && (i2cReg[I2C_POWER_MODE] == 1 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
       && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
       && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
-    float vin = getInputVoltage();
-    float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
-    if (vin < vlow) {  // input voltage is below the low voltage threshold
+    int vin = getInputVoltage();
+    if (vin < VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {  // input voltage is below the low voltage threshold
       lowVoltageCacheInteger = i2cReg[I2C_VOLTAGE_IN_I];
       lowVoltageCacheDecimal = i2cReg[I2C_VOLTAGE_IN_D];
       updateRegister(I2C_LV_SHUTDOWN, 1);
@@ -1205,12 +1203,14 @@ void adjustRTCIfNeeded() {
     if (i2cReg[I2C_CONF_RTC_ENABLE_TC] == 1) {
       char t = getTemperature();
       char adj = 0;
+      // same results as the previous floating-point formulas (rounded toward zero):
+      //   t < 26:       (t - 26) * 0.126728111 = -(26 - t) * 55 / 434
+      //   32 < t <= 42: (t - 32) * -0.092165899 is between -0.93 and -0.09, always rounded to 0
+      //   t > 42:       -0.921658986 + (t - 42) * -0.276497696 = -(200 + (t - 42) * 60) / 217
       if (t < 26) {
-        adj = (t - 26) * 0.126728111f;
-      } else if (t > 32 && t <= 42) {
-        adj = (t - 32) * -0.092165899f;
+        adj = -(char)((unsigned int)(26 - t) * 55 / 434);
       } else if (t > 42) {
-        adj = -0.921658986f + (t - 42) * -0.276497696f;
+        adj = -(char)((200 + (unsigned int)(t - 42) * 60) / 217);
       }
       byte data = value2Offset(offset2Value(i2cReg[I2C_CONF_RTC_OFFSET]) + adj);
       writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &data, 1);
