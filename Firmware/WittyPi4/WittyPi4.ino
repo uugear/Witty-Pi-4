@@ -738,7 +738,6 @@ void receiveEvent(int count) {
 
         // if RTC offset value is changed, immediately update to RTC
         if (i2cIndex == I2C_CONF_RTC_OFFSET) {
-          updateRegister(I2C_RTC_OFFSET, i2cReg[I2C_CONF_RTC_OFFSET]);
           writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &i2cReg[I2C_CONF_RTC_OFFSET], 1);
         }
       }
