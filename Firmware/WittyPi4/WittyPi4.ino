@@ -934,9 +934,11 @@ ISR (TIM1_OVF_vect) {
 
 
 // update I2C register and save to EEPROM
+// the measured values (registers 1-6) are not saved: they change all the time and would wear out the EEPROM,
+// and they are measured again when the integer part register is read
 void updateRegister(byte index, byte value) {
   i2cReg[index] = value;
-  if (index < I2C_REG_COUNT) {
+  if (index > I2C_CURRENT_OUT_D && index < I2C_REG_COUNT) {
     EEPROM.update(index, value);
   }
 }
