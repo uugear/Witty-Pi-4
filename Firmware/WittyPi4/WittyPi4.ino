@@ -321,9 +321,6 @@ void loop() {
 
 // initialize the registers and synchronize with EEPROM
 void initializeRegisters() {
-  i2cReg[I2C_ID] = FIRMWARE_ID;
-  i2cReg[I2C_FW_REVISION] = FIRMWARE_REVISION;
-  
   i2cReg[I2C_CONF_ADDRESS] = 0x08;
 
   i2cReg[I2C_CONF_PULSE_INTERVAL] = 4;
@@ -353,6 +350,10 @@ void initializeRegisters() {
       i2cReg[i] = val;
     } 
   }
+
+  // firmware ID and revision always come from this firmware, not from EEPROM
+  i2cReg[I2C_ID] = FIRMWARE_ID;
+  i2cReg[I2C_FW_REVISION] = FIRMWARE_REVISION;
 
   // copy some EEPROM backed data to PCF85063 and LM75B
   writeToDevice(ADDRESS_LM75B, I2C_LM75B_TOS - I2C_LM75B_TEMPERATURE, &i2cReg[I2C_CONF_OVER_TEMP_POINT], 1);
