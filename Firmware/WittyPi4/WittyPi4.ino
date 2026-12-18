@@ -17,6 +17,8 @@
 #define SCL_PORT PORTA
 #include "SoftWireMaster.h"
 
+#include "watchdog.h"
+
 #include <WireS.h>
 #include <core_timers.h>
 #include <avr/sleep.h>
@@ -99,7 +101,7 @@
 #define I2C_ALARM2_TRIGGERED        10  // 1 if alarm2 (shutdown) has been triggered
 #define I2C_ACTION_REASON           11  // the latest action reason: 1-alarm1; 2-alarm2; 3-click; 4-low voltage; 5-voltage restored; 6-over temperature; 7-below temperature; 8-alarm1 delayed; 9-USB 5V connected (L3V7 only); 10-power connected; 11-reboot; 12-guaranteed wake
 #define I2C_FW_REVISION             12  // the firmware revision
-#define I2C_RESET_FLAGS             13  // MCUSR at the latest MCU start-up: bit0-power-on; bit1-external reset; bit2-brown-out; bit3-watchdog
+#define I2C_RESET_FLAGS             13  // MCUSR at the latest MCU start-up: bit0-power-on; bit1-external reset; bit2-brown-out; bit3-watchdog; bit7~4-SITE_xxx code when bit3 is set
 #define I2C_POWER_CUT_REASON        14  // reason for the latest power cut: 1-MCU start-up; 2-shutdown completed; 3-forced by long press
 #define I2C_START_COUNT             15  // number of MCU start-ups (any reset), saved to EEPROM, wraps around after 254
 
@@ -203,6 +205,31 @@
 #define CUT_REASON_SHUTDOWN       2   // power is cut after the shutdown process completed
 #define CUT_REASON_FORCED         3   // power is cut because button is pressed and held
 
+/**
+ * Code section that is running (bit7~4 of I2C_RESET_FLAGS after a watchdog reset)
+ * Each interrupt routine sets its code when it starts and restores the previous code when it returns.
+ */
+#define SITE_NONE                 0   // main program, no interrupt routine is running
+#define SITE_WDT_LED              1   // watchdog interrupt: white LED
+#define SITE_WDT_POWER_MODE       2   // watchdog interrupt: power mode (Witty Pi 4 L3V7)
+#define SITE_WDT_LOW_VOLTAGE      3   // watchdog interrupt: low voltage detection
+#define SITE_WDT_TEMPERATURE      4   // watchdog interrupt: temperature actions (reads LM75B)
+#define SITE_WDT_ALARM            5   // watchdog interrupt: RTC alarms (reads RTC)
+#define SITE_WDT_ADJUST_RTC       6   // watchdog interrupt: RTC offset adjustment (writes RTC)
+#define SITE_WDT_DELAYED_ALARM1   7   // watchdog interrupt: delayed startup alarm
+#define SITE_I2C_REQUEST          8   // I2C slave: master reads from this device
+#define SITE_I2C_RECEIVE          9   // I2C slave: master writes to this device
+#define SITE_TXD                  10  // pin change interrupt for TXD
+#define SITE_BUTTON_SYS_UP        11  // pin change interrupt for button and SYS_UP
+#define SITE_TIMER1               12  // Timer1 interrupt (power cut delay), including sleep() after power cut
+
+/**
+ * Watchdog: interrupt and system reset mode, 1 second (WDP = 0110)
+ * The interrupt is the time base of this firmware. The hardware clears WDIE at each time-out, and the
+ * interrupt routine sets it again when it completes; if it does not, the next time-out resets the MCU.
+ */
+#define WATCHDOG_CONFIG           (_BV(WDIE) | _BV(WDE) | _BV(WDP2) | _BV(WDP1))
+
 
 volatile byte i2cReg[I2C_REG_COUNT];
 
@@ -254,10 +281,6 @@ SoftWireMaster softWireMaster;  // software I2C master
 
 
 void setup() {
-  // save and clear the reset flags, before anything else
-  byte resetFlags = MCUSR;
-  MCUSR = 0;
-
   // initialize software I2C master
   softWireMaster.begin();
 
@@ -275,7 +298,12 @@ void setup() {
 
   // initlize registers
   initializeRegisters();
+  resetFlags &= 0x0F;
+  if (resetFlags & _BV(WDRF)) {
+    resetFlags |= (currentSite << 4);   // the code section that was running when the watchdog reset the MCU
+  }
   i2cReg[I2C_RESET_FLAGS] = resetFlags;
+  currentSite = SITE_NONE;
   i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_STARTUP;
   updateRegister(I2C_START_COUNT, (i2cReg[I2C_START_COUNT] >= 254) ? 0 : i2cReg[I2C_START_COUNT] + 1);
 
@@ -297,7 +325,7 @@ void setup() {
   timer1_enable();
 
   // enable watchdog
-  watchdog_enable(0);
+  watchdog_enable();
   
   // enable all interrupts
   sei();
@@ -362,11 +390,11 @@ void initializeRegisters() {
 }
 
 
-// enable watchdog timer with specified wdp (or get it from I2C_CONF_PULSE_INTERVAL)
-void watchdog_enable(byte wdp) {
+// enable watchdog timer: interrupt every second, and reset if the interrupt routine does not complete
+void watchdog_enable() {
   cli();
-  WDTCSR |= _BV(WDIE);
-  WDTCSR |= 6;  // trigger every second
+  __asm__ __volatile__ ("wdr");
+  WDTCSR = WATCHDOG_CONFIG;
   sei();
 }
 
@@ -706,6 +734,9 @@ boolean addressEvent(uint16_t slaveAddress, uint8_t startCount) {
 
 // receives a sequence of data from i2c master (master writes to this device)
 void receiveEvent(int count) {
+  byte prevSite = currentSite;
+  currentSite = SITE_I2C_RECEIVE;
+
   if (TinyWireS.available()) {
     i2cIndex = TinyWireS.read();
     if (i2cIndex >= I2C_LM75B_TEMPERATURE && i2cIndex <= I2C_LM75B_TOS) {  // mapped to LM75B's register
@@ -743,11 +774,16 @@ void receiveEvent(int count) {
       }
     }
   }
+
+  currentSite = prevSite;
 }
 
 
 // i2c master requests data from this device (master reads from this device)
 void requestEvent() {
+  byte prevSite = currentSite;
+  currentSite = SITE_I2C_REQUEST;
+
   switch (i2cIndex) {
     case I2C_VOLTAGE_IN_I:
       getInputVoltage();
@@ -784,12 +820,17 @@ void requestEvent() {
   } else {
     TinyWireS.write(i2cReg[i2cIndex]);  // direct i2c register
   }
+
+  currentSite = prevSite;
 }
 
 
 // watchdog interrupt routine
 ISR (WDT_vect) {
+  byte prevSite = currentSite;
+
   // turn off white LED after delay
+  currentSite = SITE_WDT_LED;
   ledUpTime++;
   if (ledUpTime == 3) {
     ledUpTime = 0;
@@ -798,17 +839,20 @@ ISR (WDT_vect) {
 
 #if IS_L3V7
   // update power mode
+  currentSite = SITE_WDT_POWER_MODE;
   if (powerIsOn) {
     updatePowerMode();
   }
 
   // detect low voltage
+  currentSite = SITE_WDT_LOW_VOLTAGE;
   if (skipLowVoltageDetectCount < 255) {
     skipLowVoltageDetectCount ++;
   }
   detectLowVoltage();
 #else
   // process low voltage
+  currentSite = SITE_WDT_LOW_VOLTAGE;
   if (skipLowVoltageDetectCount < 255) {
     skipLowVoltageDetectCount ++;
   }
@@ -816,15 +860,19 @@ ISR (WDT_vect) {
 #endif
 
   // handle temperature related actions
+  currentSite = SITE_WDT_TEMPERATURE;
   handleTemperatureActtonsIfNeeded();
 
   // process RTC alarms
+  currentSite = SITE_WDT_ALARM;
   processAlarmIfNeeded();
 
   // adjust RTC
+  currentSite = SITE_WDT_ADJUST_RTC;
   adjustRTCIfNeeded();
 
   // process delayed Alarm1 (startup)
+  currentSite = SITE_WDT_DELAYED_ALARM1;
   if (!powerIsOn && alarm1Delayed > 0) {
     alarm1Delayed ++;
     if (alarm1Delayed == 4) {
@@ -833,11 +881,19 @@ ISR (WDT_vect) {
       emulateButtonClick();
     }
   }
+
+  currentSite = prevSite;
+
+  // completed: allow the next interrupt (otherwise the next time-out resets the MCU)
+  WDTCSR = WATCHDOG_CONFIG;
 }
 
 
 // pin state change interrupt routine for PCINT0_vect (PCINT0~7) 
 ISR (PCINT0_vect) {
+  byte prevSite = currentSite;
+  currentSite = SITE_TXD;
+
   if (PINA & _BV(BIT_TX_UP)) {
     if (!listenToTxd) {
       // start listen to TXD pin;
@@ -853,11 +909,16 @@ ISR (PCINT0_vect) {
      TCNT1 = getPowerCutPreloadTimer(true);
     }
   }
+
+  currentSite = prevSite;
 }
 
 
 // pin state change interrupt routine for PCINT1_vect (PCINT8~15)
 ISR (PCINT1_vect) {
+  byte prevSite = currentSite;
+  currentSite = SITE_BUTTON_SYS_UP;
+
   byte button = (PINB & _BV(BIT_BUTTON)) ? 1 : 0;
   byte systemUp = (PINB & _BV(BIT_SYS_UP)) ? 1 : 0;
 
@@ -905,11 +966,16 @@ ISR (PCINT1_vect) {
 
   lastButton = button;
   lastSystemUp = systemUp;
+
+  currentSite = prevSite;
 }
 
 
 // timer1 overflow interrupt routine
 ISR (TIM1_OVF_vect) {
+  byte prevSite = currentSite;
+  currentSite = SITE_TIMER1;
+
   if (powerCutDelay == 0) {
     // cut the power after delay
     TCNT1 = getPowerCutPreloadTimer(true);
@@ -930,6 +996,8 @@ ISR (TIM1_OVF_vect) {
     TCNT1 = getPowerCutPreloadTimer(false);
     forcePowerCutIfNeeded();
   }
+
+  currentSite = prevSite;
 }
 
 
