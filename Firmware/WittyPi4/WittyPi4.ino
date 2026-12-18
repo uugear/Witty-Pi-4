@@ -519,9 +519,7 @@ void sleep() {
 void cutPower() {
   powerIsOn = false;
   PORTA &= ~_BV(BIT_CTRL);
-#if !IS_L3V7
-  turnOffFromTXD = false;   // TODO: L3V7 firmware never clears this flag (known bug, kept as is)
-#endif
+  turnOffFromTXD = false;
 }
 
 
@@ -919,6 +917,7 @@ ISR (TIM1_OVF_vect) {
     if (turningOff) {
       if (turnOffFromTXD && (PINA & _BV(BIT_TX_UP))) {  // if it is rebooting
         turningOff = false;
+        turnOffFromTXD = false;
         updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
         ledOn();
       } else {  // cut the power and enter sleep
