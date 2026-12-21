@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build firmware for Witty Pi 4, Witty Pi 4 Mini and Witty Pi 4 L3V7
 #
-# Requires: Arduino IDE 1.8.x (for arduino-builder), ATTinyCore 1.5.2, python3
+# Requires: Arduino IDE 1.8.x (for arduino-builder), ATTinyCore 1.5.2
 # Default paths can be overridden with environment variables, e.g.:
 #   ARDUINO_IDE=/opt/arduino-1.8.19 ARDUINO_DATA=~/.arduino15 ./build.sh
 set -euo pipefail
@@ -28,7 +28,6 @@ for p in "$AB/arduino-builder" "$GCC/bin/avr-gcc" "$CORE/boards.txt"; do
     exit 1
   fi
 done
-command -v python3 >/dev/null || { echo "ERROR: python3 not found" >&2; exit 1; }
 
 FQBN="ATTinyCore:avr:attinyx41:chip=841,LTO=enable,clock=8internal,eesave=aenable,bod=2v7,bodact=enabled,bodpd=enabled,pinmapping=old,wiremode=slave,millis=disabled,neopixelport=porta"
 OUT="$PWD/build"
@@ -65,26 +64,11 @@ build() {  # $1 = sketch folder, $2 = extra compiler flags, $3 = board name
 }
 
 rm -f "$OUT"/*.hex
-build WittyPi4      "-DWP4_PRODUCT=1" WittyPi4;       WP4_HEX=$BUILT_HEX
-build WittyPi4      "-DWP4_PRODUCT=2" WittyPi4_Mini;  MINI_HEX=$BUILT_HEX
+# Witty Pi 4 and Mini share one source; they differ in the firmware ID and in the handling of register 41
+# (see POWER_MODE_IGNORED in WittyPi4.ino)
+build WittyPi4      "-DWP4_PRODUCT=1" WittyPi4
+build WittyPi4      "-DWP4_PRODUCT=2" WittyPi4_Mini
 build WittyPi4      "-DWP4_PRODUCT=3" WittyPi4_L3V7
-
-# Witty Pi 4 and Mini share one source: only the firmware ID may differ
-python3 - "$WP4_HEX" "$MINI_HEX" <<'EOF'
-import sys
-def load(p):
-    b = {}
-    for l in open(p):
-        if l[7:9] == '00':
-            a = int(l[3:7], 16)
-            for i, x in enumerate(bytes.fromhex(l[9:9 + 2 * int(l[1:3], 16)])):
-                b[a + i] = x
-    return b
-a, m = load(sys.argv[1]), load(sys.argv[2])
-d = [k for k in set(a) | set(m) if a.get(k) != m.get(k)]
-assert a.keys() == m.keys() and len(d) == 1, f"WP4 vs Mini: unexpected diff of {len(d)} bytes"
-print("OK: WP4 and Mini differ only in firmware ID")
-EOF
 
 # Checksums for the release notes
 (cd "$OUT" && shasum -a 256 *.hex)

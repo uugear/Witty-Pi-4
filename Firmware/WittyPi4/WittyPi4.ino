@@ -139,8 +139,13 @@
 #define I2C_CONF_FLAG_ALARM1        39  // a flag that indicates alarm1 is triggered and not processed
 #define I2C_CONF_FLAG_ALARM2        40  // a flag that indicates alarm2 is triggered and not processed
 
-#define I2C_CONF_IGNORE_POWER_MODE  41  // set 1 to ignore I2C_POWER_MODE for low voltage shutdown and recovery
+#define I2C_CONF_IGNORE_POWER_MODE  41  // set 1 to ignore I2C_POWER_MODE for low voltage shutdown and recovery (not on Witty Pi 4)
 #define I2C_CONF_IGNORE_LV_SHUTDOWN 42  // set 1 to ignore I2C_LV_SHUTDOWN for low voltage shutdown and recovery
+
+// Witty Pi 4 always ignores I2C_CONF_IGNORE_POWER_MODE: its USB-C 5V is tied to the output of the DC/DC converter and
+// back-feeds VIN to about 4.6V, so in power mode 0 the measured input voltage does not belong to a supply on VIN.
+// Witty Pi 4 Mini only monitors VIN and L3V7 has separate USB and battery inputs, so they honor the register.
+#define POWER_MODE_IGNORED  (WP4_PRODUCT != PRODUCT_WITTY_PI_4 && i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
 
 #define I2C_CONF_BELOW_TEMP_ACTION  43  // action for below temperature: 0-do nothing; 1-shutdown; 2-startup
 #define I2C_CONF_BELOW_TEMP_POINT   44  // set point for below temperature
@@ -537,7 +542,7 @@ void sleep() {
   
         // check input voltage if shutdown because of low voltage, and recovery voltage has been set
         // will skip checking I2C_LV_SHUTDOWN if I2C_CONF_LOW_VOLTAGE is set to 0xFF
-        if ((i2cReg[I2C_POWER_MODE] == 1 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1) 
+        if ((i2cReg[I2C_POWER_MODE] == 1 || POWER_MODE_IGNORED)
             && (i2cReg[I2C_LV_SHUTDOWN] == 1 || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1) 
             && i2cReg[I2C_CONF_RECOVERY_VOLTAGE] != 255) {
           if (vin >= VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10)) {
@@ -662,7 +667,7 @@ byte detectLowVoltage() {
     return 0;
   }
   if (powerIsOn && systemIsUp 
-      && (i2cReg[I2C_POWER_MODE] != 0 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
+      && (i2cReg[I2C_POWER_MODE] != 0 || POWER_MODE_IGNORED)
       && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
       && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
     int vin = getInputVoltage();
@@ -1088,9 +1093,9 @@ int turnOnAdcAndGetInputVoltage() {
 
 // check wether alarm can be triggered
 boolean canTriggerAlarm() {
-  // in power mode 0 the input voltage is not checked, unless I2C_CONF_IGNORE_POWER_MODE is set (as for low voltage
-  // shutdown and recovery)
-  if (powerIsOn || (i2cReg[I2C_POWER_MODE] == 0 && i2cReg[I2C_CONF_IGNORE_POWER_MODE] != 1)) {
+  // in power mode 0 the input voltage is not checked, unless I2C_CONF_IGNORE_POWER_MODE is set and honored (as for
+  // low voltage shutdown and recovery)
+  if (powerIsOn || (i2cReg[I2C_POWER_MODE] == 0 && !POWER_MODE_IGNORED)) {
     return true;
   }
   int vin = turnOnAdcAndGetInputVoltage();
@@ -1248,7 +1253,7 @@ void processLowVoltageIfNeeded() {
   }
   // if input voltage is not fixed 5V, detect low voltage
   if (powerIsOn && systemIsUp 
-      && (i2cReg[I2C_POWER_MODE] == 1 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
+      && (i2cReg[I2C_POWER_MODE] == 1 || POWER_MODE_IGNORED)
       && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
       && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
     int vin = getInputVoltage();
