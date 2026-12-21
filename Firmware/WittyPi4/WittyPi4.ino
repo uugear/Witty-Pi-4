@@ -255,6 +255,8 @@ volatile boolean turningOff = false;
 
 volatile boolean wakeupByWatchdog = false;
 
+volatile boolean watchdogTicked = false;  // set by every watchdog interrupt, cleared by the sleep loop
+
 volatile boolean ledIsOn = false;
 
 volatile unsigned int powerCutDelay = 0;
@@ -449,9 +451,12 @@ void sleep() {
   sei();
 
   wakeupByWatchdog = true;
+  watchdogTicked = false;
   do {
     sleep_cpu();                          // sleep
-    if (wakeupByWatchdog) {               // wake up by watch dog
+    // an I2C transaction also wakes the MCU up: do the work below only once per watchdog interrupt (1 second)
+    if (wakeupByWatchdog && watchdogTicked) {
+      watchdogTicked = false;
 
       boolean guaranteedWake = false;
       unsigned long guaranteedWakeThreshold = (i2cReg[I2C_CONF_GUARANTEED_WAKE] & 0x7F);
@@ -847,6 +852,8 @@ void requestEvent() {
 // watchdog interrupt routine
 ISR (WDT_vect) {
   byte prevSite = currentSite;
+
+  watchdogTicked = true;
 
   // turn off white LED after delay
   currentSite = SITE_WDT_LED;
