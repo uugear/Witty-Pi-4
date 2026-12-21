@@ -477,8 +477,8 @@ void sleep() {
           if (i2cReg[I2C_POWER_MODE] == 0) {
             guaranteedWake = true;  // USB 5V is connected, wake up the device
           } else {
-            if (vin > VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {
-              guaranteedWake = true; // battery voltage is higher than low-voltage threshold
+            if (vin >= VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {
+              guaranteedWake = true; // battery voltage is not below the low-voltage threshold
             } else {
               guaranteedWakeCounter = 0; // battery voltage is too low, will try again later
             }
@@ -631,20 +631,21 @@ void updateValueRegisters(byte index, int value) {
 }
 
 
-// update power mode according to input voltage, and return the input voltage (as a voltage code)
+// update power mode according to input voltage, and return the calibrated input voltage (as a voltage code)
+// The power mode reflects how the board is powered, so it is decided with the raw input voltage and the VIN calibration
+// does not move it; the returned value is calibrated, like every input voltage compared with the low voltage and
+// recovery thresholds.
 int updatePowerMode() {
-#if IS_L3V7
-  int vin = turnOnAdcAndGetInputVoltage();
-  updateRegister(I2C_POWER_MODE, vin < VCODE(435) ? 2 : 0);   // below 4.35V
-  return vin;
-#else
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
-  int vin = getRawInputVoltage();   // without calibration
-  ADCSRA = bk;  
+  int vin = getRawInputVoltage();
+  ADCSRA = bk;
+#if IS_L3V7
+  updateRegister(I2C_POWER_MODE, vin < VCODE(415) ? 2 : 0);   // below 4.15V (4.35V with the default calibration +0.20V)
+#else
   updateRegister(I2C_POWER_MODE, (vin > VCODE(525)) ? 1 : 0);  // above 5.25V
-  return vin;
 #endif
+  return vin + VCODE(getAdjustValue(I2C_CONF_ADJ_VIN));
 }
 
 
@@ -1094,21 +1095,22 @@ boolean canTriggerAlarm() {
   }
   int vin = turnOnAdcAndGetInputVoltage();
   int vlow = VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10);
+  // below the threshold: vin < vlow; recovered: vin >= vrec (as in the low voltage detection and the sleep loop)
   if (i2cReg[I2C_LV_SHUTDOWN] == 1) {
 #if IS_L3V7
-    if (vin > vlow) {
+    if (vin >= vlow) {
       return true;
     }
 #else
-    if (vin > vlow) {
+    if (vin >= vlow) {
       int vrec = VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10);
-      if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255 || vin > vrec) {
+      if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255 || vin >= vrec) {
         return true;
       }
     }
 #endif
   } else {
-    if (vin > vlow || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255) {
+    if (vin >= vlow || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255) {
       return true;
     } else {
       // Vin dropped under Vlow after shutdown: set the flag now, and save it to EEPROM later
