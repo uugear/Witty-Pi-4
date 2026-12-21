@@ -1087,7 +1087,9 @@ int turnOnAdcAndGetInputVoltage() {
 
 // check wether alarm can be triggered
 boolean canTriggerAlarm() {
-  if (powerIsOn || i2cReg[I2C_POWER_MODE] == 0) {
+  // in power mode 0 the input voltage is not checked, unless I2C_CONF_IGNORE_POWER_MODE is set (as for low voltage
+  // shutdown and recovery)
+  if (powerIsOn || (i2cReg[I2C_POWER_MODE] == 0 && i2cReg[I2C_CONF_IGNORE_POWER_MODE] != 1)) {
     return true;
   }
   int vin = turnOnAdcAndGetInputVoltage();
