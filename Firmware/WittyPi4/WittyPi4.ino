@@ -22,6 +22,7 @@
 #include <WireS.h>
 #include <core_timers.h>
 #include <avr/sleep.h>
+#include <util/atomic.h>
 #include <EEPROM.h>
 
 /*
@@ -591,7 +592,12 @@ void ledOff() {
 
 // get input voltage (as a voltage code), without calibration
 int getRawInputVoltage() {
-  unsigned int adc = analogRead(PIN_VIN);
+  unsigned int adc;
+  // when called outside interrupts (sleep loop, setup), an interrupt routine that reads the ADC must not
+  // run during this conversion: it would change the channel and leave its own result in the ADC register
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    adc = analogRead(PIN_VIN);
+  }
   unsigned int x = adc * 4;   // adc * 190/31 = adc * 6 + adc * 4/31
   return VCODE(adc * 6 + x / 31) + (x % 31 != 0);
 }
@@ -793,6 +799,9 @@ void requestEvent() {
   byte prevSite = currentSite;
   currentSite = SITE_I2C_REQUEST;
 
+  // the ADC is off while sleeping (I2C wakes the MCU up): turn it on for the measurement and restore it
+  byte bk = ADCSRA;
+  ADCSRA |= _BV(ADEN);
   switch (i2cIndex) {
     case I2C_VOLTAGE_IN_I:
       getInputVoltage();
@@ -807,6 +816,7 @@ void requestEvent() {
       updatePowerMode();
       break;
   }
+  ADCSRA = bk;
 
   if (i2cIndex >= I2C_LM75B_TEMPERATURE && i2cIndex <= I2C_LM75B_TOS) {  // mapped to LM75B's register
     softWireMaster.beginTransmission(ADDRESS_LM75B);
