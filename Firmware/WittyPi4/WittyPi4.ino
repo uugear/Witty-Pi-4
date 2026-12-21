@@ -257,6 +257,9 @@ volatile boolean wakeupByWatchdog = false;
 
 volatile boolean watchdogTicked = false;  // set by every watchdog interrupt, cleared by the sleep loop
 
+volatile boolean i2cActive = false;       // an I2C transaction with this device is in progress
+volatile byte i2cActiveTicks = 0;         // watchdog interrupts since the transaction started
+
 volatile boolean ledIsOn = false;
 
 volatile unsigned int powerCutDelay = 0;
@@ -324,6 +327,7 @@ void setup() {
   TinyWireS.onAddrReceive(addressEvent);
   TinyWireS.onReceive(receiveEvent);
   TinyWireS.onRequest(requestEvent);
+  TinyWireS.onStop(stopEvent);
 
   // disable global interrupts
   cli();
@@ -453,6 +457,11 @@ void sleep() {
   wakeupByWatchdog = true;
   watchdogTicked = false;
   do {
+    // in power-down only the I2C address match wakes the MCU up: the rest of a transaction (data, stop) would
+    // wait for the next wake-up with SCL held low, and the master times out. Use idle mode until it ends.
+    cli();
+    set_sleep_mode(i2cActive ? SLEEP_MODE_IDLE : SLEEP_MODE_PWR_DOWN);
+    sei();
     sleep_cpu();                          // sleep
     // an I2C transaction also wakes the MCU up: do the work below only once per watchdog interrupt (1 second)
     if (wakeupByWatchdog && watchdogTicked) {
@@ -745,10 +754,18 @@ unsigned int getPowerCutPreloadTimer(boolean reset) {
 
 // receives a sequence of start|address|direction bit from i2c master
 boolean addressEvent(uint16_t slaveAddress, uint8_t startCount) {
+  i2cActive = true;
+  i2cActiveTicks = 0;
   if (startCount > 0 && TinyWireS.available()) {
     i2cIndex = TinyWireS.read();
   }
   return true;
+}
+
+
+// stop condition after the master read from this device
+void stopEvent() {
+  i2cActive = false;
 }
 
 
@@ -795,6 +812,7 @@ void receiveEvent(int count) {
     }
   }
 
+  i2cActive = false;  // called at the stop condition
   currentSite = prevSite;
 }
 
@@ -854,6 +872,11 @@ ISR (WDT_vect) {
   byte prevSite = currentSite;
 
   watchdogTicked = true;
+
+  // the stop condition of an I2C transaction was missed (e.g. bus error): give up waiting for it
+  if (i2cActive && ++i2cActiveTicks >= 2) {
+    i2cActive = false;
+  }
 
   // turn off white LED after delay
   currentSite = SITE_WDT_LED;
