@@ -230,6 +230,13 @@
  */
 #define WATCHDOG_CONFIG           (_BV(WDIE) | _BV(WDE) | _BV(WDP2) | _BV(WDP1))
 
+/**
+ * Delay (in seconds) before the low-voltage flag set while the power is off is saved to EEPROM.
+ * When the power source is removed, the input voltage passes the threshold while it falls, and the MCU
+ * resets before the delay ends, so the flag is not saved and is not reported after the next power-on.
+ */
+#define LV_FLAG_SAVE_DELAY        60
+
 
 volatile byte i2cReg[I2C_REG_COUNT];
 
@@ -276,6 +283,8 @@ volatile unsigned long guaranteedWakeCounter = 0;
 volatile byte lowVoltageCacheInteger = 0;
 
 volatile byte lowVoltageCacheDecimal = 0;
+
+volatile byte lvFlagSaveCountdown = 0;
 
 SoftWireMaster softWireMaster;  // software I2C master
 
@@ -865,6 +874,7 @@ ISR (WDT_vect) {
 
   // process RTC alarms
   currentSite = SITE_WDT_ALARM;
+  saveLowVoltageFlagIfDue();
   processAlarmIfNeeded();
 
   // adjust RTC
@@ -1059,11 +1069,23 @@ boolean canTriggerAlarm() {
     if (vin > vlow || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255) {
       return true;
     } else {
-      // this will update the I2C_LV_SHUTDOWN flag when Vin drop under Vlow after shutdown
-      updateRegister(I2C_LV_SHUTDOWN, 1);
+      // Vin dropped under Vlow after shutdown: set the flag now, and save it to EEPROM later
+      i2cReg[I2C_LV_SHUTDOWN] = 1;
+      lvFlagSaveCountdown = LV_FLAG_SAVE_DELAY;
     }
   }
   return false;
+}
+
+
+// save the low-voltage flag set by canTriggerAlarm() to EEPROM, if it is still set when the delay ends
+void saveLowVoltageFlagIfDue() {
+  if (lvFlagSaveCountdown > 0) {
+    lvFlagSaveCountdown --;
+    if (lvFlagSaveCountdown == 0 && i2cReg[I2C_LV_SHUTDOWN] == 1) {
+      updateRegister(I2C_LV_SHUTDOWN, 1);
+    }
+  }
 }
 
 
