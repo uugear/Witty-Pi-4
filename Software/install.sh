@@ -137,9 +137,19 @@ if [ $ERR -eq 0 ]; then
     chmod +x beforeScript.sh
     chmod +x afterStartup.sh
     chmod +x beforeShutdown.sh
-    sed -e "s#/home/pi/wittypi#$DIR#g" init.sh >/etc/init.d/wittypi
-    chmod +x /etc/init.d/wittypi
-    update-rc.d wittypi defaults || ((ERR++))
+    # run the daemon as a systemd service; remove the SysV init script used before V4.24, if any
+    if [ -f /etc/init.d/wittypi ]; then
+      update-rc.d -f wittypi remove
+      rm -f /etc/init.d/wittypi
+    fi
+    # (the redirection creates the target even if sed fails: do not leave an empty unit behind)
+    if sed -e "s#/home/pi/wittypi#$DIR#g" wittypi.service >/etc/systemd/system/wittypi.service; then
+      systemctl daemon-reload || ((ERR++))
+      systemctl enable wittypi.service || ((ERR++))
+    else
+      rm -f /etc/systemd/system/wittypi.service
+      ((ERR++))
+    fi
     touch wittyPi.log
     touch schedule.log
     cd ..
