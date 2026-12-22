@@ -64,12 +64,15 @@ if [ $has_mc == 1 ] ; then
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_CTRL1 0
   
   # synchronize system and RTC time
-  if [ $(rtc_has_bad_time) == 1 ]; then
+  bad_time=$(rtc_has_bad_time)
+  if [ "$bad_time" == 1 ]; then
     log 'RTC has bad time, write system time into RTC'
     system_to_rtc
-  else
+  elif [ "$bad_time" == 0 ]; then
     log 'Seems RTC has good time, write RTC time into system'
     rtc_to_system
+  else
+    log 'Can not read RTC, skip time synchronization'
   fi
 
   # check if system was shut down because of low-voltage
