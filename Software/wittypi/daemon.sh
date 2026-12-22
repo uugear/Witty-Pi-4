@@ -58,7 +58,7 @@ if [ $has_mc == 1 ] ; then
 
   # log the I2C_CONF_RTC_OFFSET
   offset=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RTC_OFFSET)
-  log "RTC offset register has value $offset"
+  log "RTC offset register has value $(format_value "$offset" %s)"
 
   # make sure register I2C_RTC_CTRL1 is 0
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_CTRL1 0
@@ -77,46 +77,41 @@ if [ $has_mc == 1 ] ; then
 
   # check if system was shut down because of low-voltage
   recovery=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LV_SHUTDOWN)
-  if [ $recovery == '0x01' ]; then
+  if [ "$recovery" == '0x01' ]; then
     log 'System was previously shut down because of low-voltage.'
   fi
   # print out firmware ID
   firmwareID=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_ID)
-  log "Firmware ID: $firmwareID"
+  log "Firmware ID: $(format_value "$firmwareID" %s)"
   # print out firmware revision
   firmwareRev=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_FW_REVISION)
-  log "Firmware Revison: $firmwareRev"
+  log "Firmware Revision: $(format_value "$firmwareRev" %s)"
+  # print out the MCU reset flags, start count and latest power cut
+  if [ $(($firmwareRev)) -ge 8 ]; then
+    diagnostics=$(get_mcu_diagnostics) || diagnostics='Can not read the MCU diagnostic registers.'
+    log "$diagnostics"
+  fi
   # print out current voltages and current
-  vout=$(get_output_voltage)
-  iout=$(get_output_current)
-  if [ $(get_power_mode) -eq 0 ]; then
-    log "Current Vout=${vout}V, Iout=${iout}A"
+  vout=$(format_value "$(get_output_voltage)" %sV)
+  iout=$(format_value "$(get_output_current)" %sA)
+  if [ "$(get_power_mode)" == 0 ]; then
+    log "Current Vout=$vout, Iout=$iout"
   else
-    vin=$(get_input_voltage)
-    log "Current Vin=${vin}V, Vout=${vout}V, Iout=${iout}A"
+    vin=$(format_value "$(get_input_voltage)" %sV)
+    log "Current Vin=$vin, Vout=$vout, Iout=$iout"
   fi
 
   # if temperature sensor thresholds are not set, set them now
   btp=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_POINT)
   otp=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_POINT)
-  if [ $btp == '0x00' ] && [ $otp == '0x00' ]; then
+  if [ "$btp" == '0x00' ] && [ "$otp" == '0x00' ]; then
     i2cset -y 0x01 $I2C_MC_ADDRESS $I2C_LM75B_THYST 0x004b w
     i2cset -y 0x01 $I2C_MC_ADDRESS $I2C_LM75B_TOS 0x0050 w
   fi
 fi
 
-# check and clear alarm flags
+# clear alarm flags (the startup reason below tells whether the startup was scheduled)
 if [ $has_mc == 1 ] ; then
-  flag1=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_FLAG_ALARM1)
-  flag2=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_FLAG_ALARM2)
-  if [ "$flag1" == "1" ]; then
-    # woke up by alarm 1 (startup)
-    log 'System startup as scheduled.'
-  elif [ "$flag2" == "1" ] ; then
-    # woke up by alarm 2 (shutdown), turn it off immediately, this should never happen
-    log 'Seems I was unexpectedly woken up by shutdown alarm, must go back to sleep...'
-    do_shutdown $HALT_PIN $has_mc
-  fi
   clear_alarm_flags
 
   reason=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_ACTION_REASON)
@@ -144,7 +139,7 @@ if [ $has_mc == 1 ] ; then
   elif [ "$reason" == $REASON_GUARANTEED_WAKE ]; then
     log 'System starts up because guaranteed wake is triggered.'
   else
-    log "Unknown/incorrect startup reason: $reason"
+    log "Unknown/incorrect startup reason: $(format_value "$reason" %s)"
   fi
 
 else
@@ -210,7 +205,7 @@ if [ $has_mc == 1 ] ; then
   elif [ "$reason" == $REASON_LOW_VOLTAGE ]; then
     vin=$(get_input_voltage)
     vlow=$(get_low_voltage_threshold)
-    log "Shutting down system because input voltge is too low: Vin=${vin}V, Vlow=${vlow}"
+    log "Shutting down system because input voltage is too low: Vin=$(format_value "$vin" %sV), Vlow=$(format_value "$vlow" %s)"
   elif [ "$reason" == $REASON_OVER_TEMPERATURE ]; then
     log 'Shutting down system because over temperature.'
     log "$(get_temperature)"
@@ -218,7 +213,7 @@ if [ $has_mc == 1 ] ; then
     log 'Shutting down system because below temperature.'
     log "$(get_temperature)"
   else
-    log "Unknown/incorrect shutdown reason: $reason"
+    log "Unknown/incorrect shutdown reason: $(format_value "$reason" %s)"
   fi
 else
   log 'Witty Pi is not connected, skip I2C communications...'

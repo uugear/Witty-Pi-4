@@ -576,10 +576,10 @@ while true; do
     vout=$(get_output_voltage)
     iout=$(get_output_current)
     voltages=">>> "
-    if [ $(get_power_mode) -ne 0 ]; then
-		  voltages+="Vin=$(printf %.02f $vin)V, "
+    if [ "$(get_power_mode)" != 0 ]; then
+		  voltages+="Vin=$(format_value "$vin" %.02fV), "
 		fi
-    voltages+="Vout=$(printf %.02f $vout)V, Iout=$(printf %.02f $iout)A"
+    voltages+="Vout=$(format_value "$vout" %.02fV), Iout=$(format_value "$iout" %.02fA)"
     
     if [ $(($firmwareID)) -eq 55 ]; then
       chrg=$(gpio -g read $CHRG_PIN)

@@ -24,6 +24,9 @@ if [ -z ${I2C_MC_ADDRESS+x} ]; then
   readonly I2C_ALARM2_TRIGGERED=10
   readonly I2C_ACTION_REASON=11
   readonly I2C_FW_REVISION=12
+  readonly I2C_RESET_FLAGS=13         # firmware revision 8 or later
+  readonly I2C_POWER_CUT_REASON=14    # firmware revision 8 or later
+  readonly I2C_START_COUNT=15         # firmware revision 8 or later
 
   readonly I2C_CONF_ADDRESS=16
   readonly I2C_CONF_DEFAULT_ON=17
@@ -464,28 +467,69 @@ i2c_write()
   fi
 }
 
+# prints the temperature in Celsius and Fahrenheit; prints N/A and returns 1 if it can not be read in 10 attempts
 get_temperature()
 {
-  local data=$(i2cget -y $I2C_BUS $I2C_MC_ADDRESS $I2C_LM75B_TEMPERATURE w)
-
-  #if [[ $data =~ ^0x[0-9a-fA-F]{4}$ && $data != 0xffff ]]; then
-  if [[ $data =~ ^0x[0-9a-fA-F]{4}$ ]]; then
-    data=$(( ((($data&0xFF)<<8)|(($data&0xFF00)>>8))>>5 ))
-    if [[ $data -ge 0x400 ]] ; then
-      data=$(( ($data&0x3FF)-1024 ))
+  local data
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    data=$(i2cget -y $I2C_BUS $I2C_MC_ADDRESS $I2C_LM75B_TEMPERATURE w)
+    if [[ $data =~ ^0x[0-9a-fA-F]{4}$ ]]; then
+      data=$(( ((($data&0xFF)<<8)|(($data&0xFF00)>>8))>>5 ))
+      if [[ $data -ge 0x400 ]] ; then
+        data=$(( ($data&0x3FF)-1024 ))
+      fi
+      local c=$(calc $data*0.125)
+      echo -n "$c$(echo $'\xc2\xb0'C)"
+      if hash awk 2>/dev/null; then
+        local f=$(awk "BEGIN { print $c*1.8+32 }")
+        echo " / $f$(echo $'\xc2\xb0'F)"
+      else
+        echo ''
+      fi
+      return 0
     fi
-    local c=$(calc $data*0.125)
-    echo -n "$c$(echo $'\xc2\xb0'C)"
-    if hash awk 2>/dev/null; then
-      local f=$(awk "BEGIN { print $c*1.8+32 }")
-      echo " / $f$(echo $'\xc2\xb0'F)"
-    else
-      echo ''
-    fi
-  else
     sleep 0.1
-    get_temperature
+  done
+  log2file "I2C read temperature failed (result=$data)"
+  echo 'N/A'
+  return 1
+}
+
+# prints the value with the printf format (e.g. %.2fV), or N/A if the value is empty (could not be read)
+format_value()
+{
+  if [ -z "$1" ]; then
+    echo 'N/A'
+  else
+    printf "$2" "$1"
   fi
+}
+
+# describes the reset flags, start count and latest power cut of the MCU (firmware revision 8 or later);
+# prints nothing and returns 1 if a register can not be read
+get_mcu_diagnostics()
+{
+  local flags reason count
+  flags=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RESET_FLAGS) || return 1
+  reason=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_POWER_CUT_REASON) || return 1
+  count=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_START_COUNT) || return 1
+  local causes=''
+  (( flags & 0x01 )) && causes+=', power-on'
+  (( flags & 0x02 )) && causes+=', external reset'
+  (( flags & 0x04 )) && causes+=', brown-out'
+  if (( flags & 0x08 )); then
+    # the code section that was running when the watchdog reset the MCU (SITE_xxx in the firmware)
+    local sites=('main program' 'white LED' 'power mode' 'low voltage detection' 'temperature actions'
+                 'RTC alarms' 'RTC offset adjustment' 'delayed startup alarm' 'I2C read' 'I2C write' 'TXD'
+                 'button or SYS_UP' 'power cut delay')
+    local site=$(( (flags >> 4) & 0x0F ))
+    causes+=", watchdog in ${sites[$site]:-unknown section $site}"
+  fi
+  causes=${causes#, }
+  local cuts=('none' 'MCU start-up' 'shutdown completed' 'forced by long press')
+  local cut=${cuts[$(( reason ))]:-unknown ($reason)}
+  echo "MCU reset flags: $flags (${causes:-none}), MCU start count: $(( count )), latest power cut: $cut"
 }
 
 clear_alarm_flags()
