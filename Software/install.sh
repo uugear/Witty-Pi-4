@@ -131,6 +131,9 @@ if [ $ERR -eq 0 ]; then
     wget https://www.uugear.com/repo/WittyPi4/LATEST -O wittyPi.zip || ((ERR++))
     unzip wittyPi.zip -d wittypi || ((ERR++))
     cd wittypi
+    # unzip restores the permissions stored in the zip, which may make files writable by every user, while the
+    # daemon runs the scripts as root (the log files below are created afterwards, writable by their owner)
+    chmod -R go-w . || ((ERR++))
     chmod +x wittyPi.sh
     chmod +x daemon.sh
     chmod +x runScript.sh
