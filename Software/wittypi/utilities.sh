@@ -697,12 +697,16 @@ clear_recovery_voltage_threshold()
 
 get_over_temperature_action()
 {
-  hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_ACTION)
+  local a
+  a=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_ACTION) || return 1
+  hex2dec $a
 }
 
 get_over_temperature_point()
 {
-  local t=$(hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_TOS))
+  local t
+  t=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_TOS) || return 1
+  t=$(hex2dec $t)
   if [ $(($t>127)) == '1' ]; then
     t=$(($t-256))
   fi
@@ -711,12 +715,16 @@ get_over_temperature_point()
 
 get_below_temperature_action()
 {
-  hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_ACTION)
+  local a
+  a=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_ACTION) || return 1
+  hex2dec $a
 }
 
 get_below_temperature_point()
 {
-  local t=$(hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_THYST))
+  local t
+  t=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_THYST) || return 1
+  t=$(hex2dec $t)
   if [ $(($t>127)) == '1' ]; then
     t=$(($t-256))
   fi
@@ -726,7 +734,10 @@ get_below_temperature_point()
 over_temperature_action()
 {
   if [ $# -eq 0 ]; then
-    over_temperature_action $(get_over_temperature_action) $(get_over_temperature_point)
+    # prints nothing and returns 1 if the action or the temperature point can not be read
+    local action point
+    action=$(get_over_temperature_action) && point=$(get_over_temperature_point) || return 1
+    over_temperature_action $action $point
   else
     local action='None'
     if [ "$1" == '1' ]; then
@@ -743,7 +754,10 @@ over_temperature_action()
 below_temperature_action()
 {
   if [ $# -eq 0 ]; then
-    below_temperature_action $(get_below_temperature_action) $(get_below_temperature_point)
+    # prints nothing and returns 1 if the action or the temperature point can not be read
+    local action point
+    action=$(get_below_temperature_action) && point=$(get_below_temperature_point) || return 1
+    below_temperature_action $action $point
   else
     local action='None'
     if [ "$1" == '1' ]; then

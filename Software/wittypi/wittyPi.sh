@@ -51,6 +51,48 @@ if [ $(is_mc_connected) -eq 1 ]; then
 fi
 
 # interactive actions
+# checks of the menu input: values are given to awk with -v, so a leading zero does not make an octal number
+# argument: input; returns 0 if it is a decimal number, e.g. 3, -1.5, .5
+is_number()
+{
+  [[ "$1" =~ ^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)$ ]]
+}
+
+# argument: input; returns 0 if it is an integer, e.g. 7, -30, 010
+is_integer()
+{
+  [[ "$1" =~ ^[+-]?[0-9]+$ ]]
+}
+
+# arguments: number, min, max; returns 0 if min <= number <= max
+in_range()
+{
+  (( $(awk -v x="$1" -v a="$2" -v b="$3" 'BEGIN { print (x + 0 >= a + 0 && x + 0 <= b + 0) }') ))
+}
+
+# arguments: number, scale; prints number * scale rounded to an integer, e.g. "scaled 11.55 10" prints 116
+scaled()
+{
+  awk -v x="$1" -v s="$2" 'BEGIN { v = x * s; v = (v < 0) ? int(v - 0.5) : int(v + 0.5); print v + 0 }'
+}
+
+# argument: value in tenths (e.g. of volts or seconds); prints it with one decimal, e.g. 116 -> 11.6
+tenths()
+{
+  awk -v v="$1" 'BEGIN { printf "%.1f", v / 10 }'
+}
+
+# arguments: register, value, message; writes the register and logs the message, or reports the failure
+write_setting()
+{
+  if i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $1 $2; then
+    log "$3"
+  else
+    echo '  Failed to change the setting.'
+  fi
+  sleep 2
+}
+
 synchronize_with_network_time()
 {
   if $(has_internet) ; then
@@ -146,7 +188,8 @@ choose_schedule_script()
       echo "  [$(($i+1))] ${files[$i]##*/}"
     done
     read -p "  Which schedule script do you want to use? (1~$count) " index
-    if [[ $index =~ [0-9]+ ]] && [ $(($index >= 1)) == '1' ] && [ $(($index <= $count)) == '1' ] ; then
+    if is_integer "$index" && in_range "$index" 1 $count; then
+      index=$(scaled "$index" 1)
       local script=${files[$((index-1))]};
       log "  Copying \"${script##*/}\" to \"schedule.wpi\"..."
       cp ${script} "$my_dir/schedule.wpi"
@@ -163,41 +206,31 @@ choose_schedule_script()
 
 configure_low_voltage_threshold()
 {
+  local min=2.0 max=25.0
   if [ $(($firmwareID)) -eq 55 ]; then
-    read -p 'Input low voltage (3.0~4.2, value in volts, 0=Disabled): ' threshold
-    if (( $(awk "BEGIN {print ($threshold >= 3.0 && $threshold <= 4.2)}") )); then
-      local t=$(calc $threshold*10)
-      set_low_voltage_threshold ${t%.*}
-      local ts=$(printf 'Low voltage threshold set to %.1fV!\n' $threshold)
-      log "  $ts" && sleep 2
-    elif (( $(awk "BEGIN {print ($threshold == 0)}") )); then
-      i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE 0xFF
-      log 'Disabled low voltage threshold!' && sleep 2
-    else
-      echo 'Please input from 3.0 to 4.2 ...' && sleep 2
+    min=3.0
+    max=4.2
+  fi
+  read -p "Input low voltage ($min~$max, value in volts, 0=Disabled): " threshold
+  if is_number "$threshold" && in_range "$threshold" $min $max; then
+    local t=$(scaled "$threshold" 10)
+    local rec
+    if [ $(($firmwareID)) -eq 55 ]; then
+      rec=255   # L3V7: register 22 is the USB 5V auto-on setting, not a voltage
+    elif ! rec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE); then
+      echo '  Can not read the recovery voltage threshold, nothing is changed.' && sleep 2
+      return
     fi
+    if ! voltage_thresholds_ok $t $(($rec)); then
+      printf '  The low voltage threshold must be at least %.1fV below the recovery voltage threshold (%.1fV).\n' $(calc $MIN_RECOVERY_GAP/10) $(calc $(($rec))/10)
+      sleep 2
+    else
+      write_setting $I2C_CONF_LOW_VOLTAGE $t "  Low voltage threshold set to $(tenths $t)V!"
+    fi
+  elif is_number "$threshold" && in_range "$threshold" 0 0; then
+    write_setting $I2C_CONF_LOW_VOLTAGE 255 'Disabled low voltage threshold!'
   else
-    read -p 'Input low voltage (2.0~25.0, value in volts, 0=Disabled): ' threshold
-    if (( $(awk "BEGIN {print ($threshold >= 2.0 && $threshold <= 25.0)}") )); then
-      local t=$(calc $threshold*10)
-      t=${t%.*}
-      local rec
-      if ! rec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE); then
-        echo '  Can not read the recovery voltage threshold, nothing is changed.' && sleep 2
-      elif ! voltage_thresholds_ok $t $(($rec)); then
-        printf '  The low voltage threshold must be at least %.1fV below the recovery voltage threshold (%.1fV).\n' $(calc $MIN_RECOVERY_GAP/10) $(calc $(($rec))/10)
-        sleep 2
-      else
-        set_low_voltage_threshold $t
-        local ts=$(printf 'Low voltage threshold set to %.1fV!\n' $threshold)
-        log "  $ts" && sleep 2
-      fi
-    elif (( $(awk "BEGIN {print ($threshold == 0)}") )); then
-      i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE 0xFF
-      log 'Disabled low voltage threshold!' && sleep 2
-    else
-      echo 'Please input from 2.0 to 25.0 ...' && sleep 2
-    fi
+    echo "Please input from $min to $max ..." && sleep 2
   fi
 }
 
@@ -207,22 +240,17 @@ configure_recovery_voltage_threshold()
     # Witty Pi 4 L3V7
     read -p 'Turn on RPi when USB 5V is connected (0=No, 1=Yes): ' action
     if [ "$action" == '0' ]; then
-      i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE 0
-      echo '  Will do nothing when USB 5V is connected.'
-      sleep 2
+      write_setting $I2C_CONF_RECOVERY_VOLTAGE 0 '  Will do nothing when USB 5V is connected.'
     elif [ "$action" == '1' ]; then
-      i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE 1
-      echo '  Will turn on RPi when USB 5V is connected.'
-      sleep 2
+      write_setting $I2C_CONF_RECOVERY_VOLTAGE 1 '  Will turn on RPi when USB 5V is connected.'
     else
       echo 'Please input 0 or 1'
     fi
   else
     # Witty Pi 4 and Mini
     read -p 'Input recovery voltage (2.0~25.0, value in volts, 0=Disabled): ' threshold
-    if (( $(awk "BEGIN {print ($threshold >= 2.0 && $threshold <= 25.0)}") )); then
-      local t=$(calc $threshold*10)
-      t=${t%.*}
+    if is_number "$threshold" && in_range "$threshold" 2.0 25.0; then
+      local t=$(scaled "$threshold" 10)
       local low
       if ! low=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE); then
         echo '  Can not read the low voltage threshold, nothing is changed.' && sleep 2
@@ -230,13 +258,10 @@ configure_recovery_voltage_threshold()
         printf '  The recovery voltage threshold must be at least %.1fV above the low voltage threshold (%.1fV).\n' $(calc $MIN_RECOVERY_GAP/10) $(calc $(($low))/10)
         sleep 2
       else
-        set_recovery_voltage_threshold $t
-        local ts=$(printf 'Recovery voltage threshold set to %.1fV!\n' $threshold)
-        log "  $ts" && sleep 2
+        write_setting $I2C_CONF_RECOVERY_VOLTAGE $t "  Recovery voltage threshold set to $(tenths $t)V!"
       fi
-    elif (( $(awk "BEGIN {print ($threshold == 0)}") )); then
-      i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE 0xFF
-      log 'Disabled recovery voltage threshold!' && sleep 2
+    elif is_number "$threshold" && in_range "$threshold" 0 0; then
+      write_setting $I2C_CONF_RECOVERY_VOLTAGE 255 'Disabled recovery voltage threshold!'
     else
       echo 'Please input from 2.0 to 25.0 ...' && sleep 2
     fi
@@ -251,7 +276,8 @@ configure_over_temperature_action()
     sleep 2
   elif [ "$oa" == '1' ] || [ "$oa" == '2' ]; then
     read -p 'Input over temperature point (-30~80, value in Celsius degree): ' ot
-    if [[ $ot =~ ^-?[0-9]+$ ]] && [ $(($ot>=-30)) == '1' ] && [ $(($ot<=80)) == '1' ]; then
+    if is_integer "$ot" && in_range "$ot" -30 80; then
+      ot=$(scaled "$ot" 1)
       set_over_temperature_action $oa $ot
       local action=$(over_temperature_action $oa $ot)
       log "  Over temperature action is set: $action"
@@ -272,7 +298,8 @@ configure_below_temperature_action()
     sleep 2
   elif [ "$ba" == '1' ] || [ "$ba" == '2' ]; then
     read -p 'Input below temperature point (-30~80, value in Celsius degree): ' bt
-    if [[ $bt =~ ^-?[0-9]+$ ]] && [ $(($bt>=-30)) == '1' ] && [ $(($bt<=80)) == '1' ]; then
+    if is_integer "$bt" && in_range "$bt" -30 80; then
+      bt=$(scaled "$bt" 1)
       set_below_temperature_action $ba $bt
       local action=$(below_temperature_action $ba $bt)
       log "  Below temperature action is set: $action"
@@ -289,8 +316,8 @@ set_default_state()
 {
   read -p 'Input new default state (1 or 0: 1=ON, 0=OFF): ' state
   case $state in
-    0) i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DEFAULT_ON 0x00 && log 'Set to "Default OFF"!' && sleep 2;;
-    1) i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DEFAULT_ON 0x01 && log 'Set to "Default ON"!' && sleep 2;;
+    0) write_setting $I2C_CONF_DEFAULT_ON 0 'Set to "Default OFF"!';;
+    1) write_setting $I2C_CONF_DEFAULT_ON 1 'Set to "Default ON"!';;
     *) echo 'Please input 1 or 0 ...' && sleep 2;;
   esac
 }
@@ -302,10 +329,9 @@ set_power_cut_delay()
     maxVal='25.0'
   fi
   read -p "Input new delay (0.0~$maxVal: value in seconds): " delay
-  if (( $(awk "BEGIN {print ($delay >= 0 && $delay <= $maxVal)}") )); then
-    local d=$(calc $delay*10)
-    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_POWER_CUT_DELAY ${d%.*}
-    log "Power cut delay set to $delay seconds!" && sleep 2
+  if is_number "$delay" && in_range "$delay" 0 $maxVal; then
+    local d=$(scaled "$delay" 10)
+    write_setting $I2C_CONF_POWER_CUT_DELAY $d "Power cut delay set to $(tenths $d) seconds!"
   else
     echo "Please input from 0.0 to $maxVal ..." && sleep 2
   fi
@@ -314,9 +340,9 @@ set_power_cut_delay()
 set_pulsing_interval()
 {
 	read -p 'Input new interval (value in seconds, 1~20): ' interval
-	if [ $interval -ge 1 ] && [ $interval -le 20 ]; then
-	  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_PULSE_INTERVAL $interval
-	  log "Pulsing interval set to $interval seconds!" && sleep 2
+	if is_integer "$interval" && in_range "$interval" 1 20; then
+	  interval=$(scaled "$interval" 1)
+	  write_setting $I2C_CONF_PULSE_INTERVAL $interval "Pulsing interval set to $interval seconds!"
 	else
 	  echo 'Please input from 1 to 20' && sleep 2
 	fi
@@ -325,9 +351,9 @@ set_pulsing_interval()
 set_white_led_duration()
 {
 	read -p 'Input new duration for white LED (value in milliseconds, 0~254): ' duration
-	if [ $duration -ge 0 ] && [ $duration -le 254 ]; then
-		i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BLINK_LED $duration
-		log "White LED duration set to $duration!" && sleep 2
+	if is_integer "$duration" && in_range "$duration" 0 254; then
+	  duration=$(scaled "$duration" 1)
+	  write_setting $I2C_CONF_BLINK_LED $duration "White LED duration set to $duration!"
 	else
 	  echo 'Please input from 0 to 254' && sleep 2
 	fi
@@ -336,9 +362,9 @@ set_white_led_duration()
 set_dummy_load_duration()
 {
 	read -p 'Input new duration for dummy load (value in milliseconds, 0~254): ' duration
-	if [ $duration -ge 0 ] && [ $duration -le 254 ]; then
-		i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DUMMY_LOAD $duration
-		log "Dummy load duration set to $duration!" && sleep 2
+	if is_integer "$duration" && in_range "$duration" 0 254; then
+	  duration=$(scaled "$duration" 1)
+	  write_setting $I2C_CONF_DUMMY_LOAD $duration "Dummy load duration set to $duration!"
 	else
 	  echo 'Please input from 0 to 254' && sleep 2
 	fi
@@ -349,13 +375,9 @@ set_adjustment()
 {
   local adj
   read -p "Input $1 adjustment (-1.27~1.27: value in $4): " adj
-  if [[ "$adj" =~ ^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] && (( $(awk "BEGIN {print ($adj >= -1.27 && $adj <= 1.27)}") )); then
+  if is_number "$adj" && in_range "$adj" -1.27 1.27; then
     local reg=$(adjustment_register_value $adj)
-    if i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $2 $reg; then
-      log "$1 adjustment set to $(adjustment_value $reg)$3!" && sleep 2
-    else
-      echo "  Failed to set the $1 adjustment." && sleep 2
-    fi
+    write_setting $2 $reg "$1 adjustment set to $(adjustment_value $reg)$3!"
   else
     echo 'Please input from -1.27 to 1.27 ...' && sleep 2
   fi
@@ -365,9 +387,9 @@ set_default_on_delay()
 {
   if [ $(($firmwareRev)) -ge 2 ]; then
     read -p 'Wait how many seconds before Auto-ON (0~10): ' delay
-  	if [ $delay -ge 0 ] && [ $delay -le 10 ]; then
-  	  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DEFAULT_ON_DELAY $delay
-  	  log "Default ON delay set to $delay seconds!" && sleep 2
+  	if is_integer "$delay" && in_range "$delay" 0 10; then
+  	  delay=$(scaled "$delay" 1)
+  	  write_setting $I2C_CONF_DEFAULT_ON_DELAY $delay "Default ON delay set to $delay seconds!"
   	else
   	  echo 'Please input from 0 to 10' && sleep 2
   	fi
@@ -381,25 +403,27 @@ other_settings()
   echo 'Here you can set:'
   echo -n '  [1] Default state when powered'
   local ds=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DEFAULT_ON)
-  if [[ $ds -eq 0 ]]; then
+  if [ -z "$ds" ]; then
+    echo ' [N/A]'
+  elif [ $(($ds)) -eq 0 ]; then
     echo ' [default OFF]'
 	else
     echo ' [default ON]'
   fi
   echo -n '  [2] Power cut delay after shutdown'
   local pcd=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_POWER_CUT_DELAY)
-  pcd=$(calc $(($pcd))/10)
-  printf ' [%.1f Seconds]\n' "$pcd"
+  [ -n "$pcd" ] && pcd="$(tenths $(($pcd))) Seconds"
+  echo " [$(format_value "$pcd" %s)]"
   echo -n '  [3] Pulsing interval during sleep'
   local pi=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_PULSE_INTERVAL)
-  pi=$(hex2dec $pi)
-  echo " [$pi Seconds]"
+  [ -n "$pi" ] && pi="$(($pi)) Seconds"
+  echo " [$(format_value "$pi" %s)]"
   echo -n '  [4] White LED duration'
   local led=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BLINK_LED)
-  printf ' [%d]\n' "$led"
+  echo " [$(format_value "$led" %d)]"
   echo -n '  [5] Dummy load duration'
   local dload=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DUMMY_LOAD)
-  printf ' [%d]\n' "$dload"
+  echo " [$(format_value "$dload" %d)]"
   echo -n '  [6] Vin adjustment'
   printf ' [%s]\n' "$(format_value "$(get_adjustment $I2C_CONF_ADJ_VIN)" %sV)"
   echo -n '  [7] Vout adjustment'
@@ -410,21 +434,21 @@ other_settings()
   if [ $(($firmwareRev)) -ge 2 ]; then
     echo -n '  [9] Default ON delay'
     local dod=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DEFAULT_ON_DELAY)
-    dod=$(hex2dec $dod)
-    echo " [$dod Seconds]"
+    [ -n "$dod" ] && dod="$(($dod)) Seconds"
+    echo " [$(format_value "$dod" %s)]"
     optionCount=9;
   fi
   read -p "Which parameter to set? (1~$optionCount) " action
   case $action in
-      [1]* ) set_default_state;;
-      [2]* ) set_power_cut_delay;;
-      [3]* ) set_pulsing_interval;;
-      [4]* ) set_white_led_duration;;
-      [5]* ) set_dummy_load_duration;;
-      [6]* ) set_adjustment Vin $I2C_CONF_ADJ_VIN V volts;;
-      [7]* ) set_adjustment Vout $I2C_CONF_ADJ_VOUT V volts;;
-      [8]* ) set_adjustment Iout $I2C_CONF_ADJ_IOUT A amps;;
-      [9]* ) set_default_on_delay;;
+      1 ) set_default_state;;
+      2 ) set_power_cut_delay;;
+      3 ) set_pulsing_interval;;
+      4 ) set_white_led_duration;;
+      5 ) set_dummy_load_duration;;
+      6 ) set_adjustment Vin $I2C_CONF_ADJ_VIN V volts;;
+      7 ) set_adjustment Vout $I2C_CONF_ADJ_VOUT V volts;;
+      8 ) set_adjustment Iout $I2C_CONF_ADJ_IOUT A amps;;
+      9 ) set_default_on_delay;;
       * ) echo "Please choose from 1 to $optionCount";;
   esac
 }
@@ -510,14 +534,14 @@ reset_data()
   echo '  [8] Perform all actions above'
   read -p "Which action to perform? (1~8) " action
   case $action in
-      [1]* ) reset_startup_time;;
-      [2]* ) reset_shutdown_time;;
-      [3]* ) delete_schedule_script;;
-      [4]* ) reset_low_voltage_threshold;;
-      [5]* ) reset_recovery_voltage_threshold;;
-      [6]* ) clear_over_temperature_action;;
-      [7]* ) clear_below_temperature_action;;
-      [8]* ) reset_all;;
+      1 ) reset_startup_time;;
+      2 ) reset_shutdown_time;;
+      3 ) delete_schedule_script;;
+      4 ) reset_low_voltage_threshold;;
+      5 ) reset_recovery_voltage_threshold;;
+      6 ) clear_over_temperature_action;;
+      7 ) clear_below_temperature_action;;
+      8 ) reset_all;;
       * ) echo 'Please choose from 1 to 8';;
   esac
 }
@@ -589,8 +613,9 @@ while true; do
     echo ''
   fi
   echo -n '  7. Set low voltage threshold'
-	lowVolt=$(get_low_voltage_threshold)
-  if [ ${#lowVolt} == '8' ]; then
+  if ! lowVolt=$(get_low_voltage_threshold); then
+    echo '  [N/A]'
+  elif [ "$lowVolt" == 'disabled' ]; then
     echo ''
   else
     echo "  [$lowVolt]";
@@ -598,30 +623,35 @@ while true; do
   if [ $(($firmwareID)) -eq 55 ]; then
     echo -n '  8. Auto-On when USB 5V is connected'
     recV=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE)
-    if [ $(($recV)) -gt 0 ]; then
+    if [ -z "$recV" ]; then
+      echo '  [N/A]'
+    elif [ $(($recV)) -gt 0 ]; then
       echo "  [Yes]";
     else
       echo "  [No]";
     fi
   else
     echo -n '  8. Set recovery voltage threshold'
-    recVolt=$(get_recovery_voltage_threshold)
-    if [ ${#recVolt} == '8' ]; then
+    if ! recVolt=$(get_recovery_voltage_threshold); then
+      echo '  [N/A]'
+    elif [ "$recVolt" == 'disabled' ]; then
       echo ''
     else
       echo "  [$recVolt]";
     fi
   fi
   echo -n '  9. Set over temperature action'
-  ota=$(over_temperature_action)
-  if [ "$ota" != '' ]; then
+  if ! ota=$(over_temperature_action); then
+    echo '  [N/A]'
+  elif [ "$ota" != '' ]; then
     echo "  [$ota]"
   else
     echo
   fi
   echo -n ' 10. Set below temperature action'
-  bta=$(below_temperature_action)
-  if [ "$bta" != '' ]; then
+  if ! bta=$(below_temperature_action); then
+    echo '  [N/A]'
+  elif [ "$bta" != '' ]; then
     echo "  [$bta]"
   else
     echo
