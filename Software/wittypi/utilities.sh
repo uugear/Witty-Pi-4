@@ -28,6 +28,9 @@ if [ -z ${I2C_MC_ADDRESS+x} ]; then
   readonly I2C_POWER_CUT_REASON=14    # firmware revision 8 or later
   readonly I2C_START_COUNT=15         # firmware revision 8 or later
 
+  # the recovery voltage threshold must be at least this much above the low voltage threshold (in 0.1V)
+  readonly MIN_RECOVERY_GAP=5
+
   readonly I2C_CONF_ADDRESS=16
   readonly I2C_CONF_DEFAULT_ON=17
   readonly I2C_CONF_PULSE_INTERVAL=18
@@ -651,6 +654,14 @@ set_low_voltage_threshold()
 set_recovery_voltage_threshold()
 {
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE $1
+}
+
+# arguments: low voltage and recovery voltage thresholds as register values (in 0.1V, 255 = disabled);
+# returns 1 if both are enabled and the recovery voltage is less than MIN_RECOVERY_GAP above the low voltage,
+# where the voltage drop under load could turn the Raspberry Pi on and off repeatedly (Witty Pi 4 and Mini)
+voltage_thresholds_ok()
+{
+  [ $1 -eq 255 ] || [ $2 -eq 255 ] || [ $(($2 - $1)) -ge $MIN_RECOVERY_GAP ]
 }
 
 clear_low_voltage_threshold()

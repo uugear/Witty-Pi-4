@@ -101,6 +101,16 @@ if [ $has_mc == 1 ] ; then
     log "Current Vin=$vin, Vout=$vout, Iout=$iout"
   fi
 
+  # warn if the recovery voltage threshold is too close to the low voltage threshold (Witty Pi 4 and Mini;
+  # the thresholds may have been set before this check existed, or by other software)
+  if [ -n "$firmwareID" ] && [ $(($firmwareID)) -ne 55 ]; then
+    low=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE)
+    rec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE)
+    if [ -n "$low" ] && [ -n "$rec" ] && ! voltage_thresholds_ok $(($low)) $(($rec)); then
+      log "$(printf 'Warning: recovery voltage threshold %.1fV is less than %.1fV above low voltage threshold %.1fV, the voltage drop under load may turn the Raspberry Pi on and off repeatedly.' $(calc $(($rec))/10) $(calc $MIN_RECOVERY_GAP/10) $(calc $(($low))/10))"
+    fi
+  fi
+
   # if temperature sensor thresholds are not set, set them now
   btp=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_POINT)
   otp=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_POINT)

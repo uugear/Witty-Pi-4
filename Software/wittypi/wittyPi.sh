@@ -180,9 +180,18 @@ configure_low_voltage_threshold()
     read -p 'Input low voltage (2.0~25.0, value in volts, 0=Disabled): ' threshold
     if (( $(awk "BEGIN {print ($threshold >= 2.0 && $threshold <= 25.0)}") )); then
       local t=$(calc $threshold*10)
-      set_low_voltage_threshold ${t%.*}
-      local ts=$(printf 'Low voltage threshold set to %.1fV!\n' $threshold)
-      log "  $ts" && sleep 2
+      t=${t%.*}
+      local rec
+      if ! rec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE); then
+        echo '  Can not read the recovery voltage threshold, nothing is changed.' && sleep 2
+      elif ! voltage_thresholds_ok $t $(($rec)); then
+        printf '  The low voltage threshold must be at least %.1fV below the recovery voltage threshold (%.1fV).\n' $(calc $MIN_RECOVERY_GAP/10) $(calc $(($rec))/10)
+        sleep 2
+      else
+        set_low_voltage_threshold $t
+        local ts=$(printf 'Low voltage threshold set to %.1fV!\n' $threshold)
+        log "  $ts" && sleep 2
+      fi
     elif (( $(awk "BEGIN {print ($threshold == 0)}") )); then
       i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE 0xFF
       log 'Disabled low voltage threshold!' && sleep 2
@@ -213,9 +222,18 @@ configure_recovery_voltage_threshold()
     read -p 'Input recovery voltage (2.0~25.0, value in volts, 0=Disabled): ' threshold
     if (( $(awk "BEGIN {print ($threshold >= 2.0 && $threshold <= 25.0)}") )); then
       local t=$(calc $threshold*10)
-      set_recovery_voltage_threshold ${t%.*}
-      local ts=$(printf 'Recovery voltage threshold set to %.1fV!\n' $threshold)
-      log "  $ts" && sleep 2
+      t=${t%.*}
+      local low
+      if ! low=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE); then
+        echo '  Can not read the low voltage threshold, nothing is changed.' && sleep 2
+      elif ! voltage_thresholds_ok $(($low)) $t; then
+        printf '  The recovery voltage threshold must be at least %.1fV above the low voltage threshold (%.1fV).\n' $(calc $MIN_RECOVERY_GAP/10) $(calc $(($low))/10)
+        sleep 2
+      else
+        set_recovery_voltage_threshold $t
+        local ts=$(printf 'Recovery voltage threshold set to %.1fV!\n' $threshold)
+        log "  $ts" && sleep 2
+      fi
     elif (( $(awk "BEGIN {print ($threshold == 0)}") )); then
       i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE 0xFF
       log 'Disabled recovery voltage threshold!' && sleep 2
