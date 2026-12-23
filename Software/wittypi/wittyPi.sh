@@ -344,49 +344,18 @@ set_dummy_load_duration()
 	fi
 }
 
-set_vin_adjustment()
+# arguments: name (Vin, Vout or Iout), adjustment register, unit (V or A), unit name (volts or amps)
+set_adjustment()
 {
-	read -p 'Input Vin adjustment (-1.27~1.27: value in volts): ' vinAdj
-  if (( $(awk "BEGIN {print ($vinAdj >= -1.27 && $vinAdj <= 1.27)}") )); then
-    local adj=$(calc $vinAdj*100)
-    if (( $(awk "BEGIN {print ($adj < 0)}") )); then
-    	adj=$((255+$adj))
+  local adj
+  read -p "Input $1 adjustment (-1.27~1.27: value in $4): " adj
+  if [[ "$adj" =~ ^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] && (( $(awk "BEGIN {print ($adj >= -1.27 && $adj <= 1.27)}") )); then
+    local reg=$(adjustment_register_value $adj)
+    if i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $2 $reg; then
+      log "$1 adjustment set to $(adjustment_value $reg)$3!" && sleep 2
+    else
+      echo "  Failed to set the $1 adjustment." && sleep 2
     fi
-    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_ADJ_VIN ${adj%.*}
-    local setting=$(printf 'Vin adjustment set to %.2fV!\n' $vinAdj)
-    log "$setting" && sleep 2
-  else
-    echo 'Please input from -1.27 to 1.27 ...' && sleep 2
-  fi
-}
-
-set_vout_adjustment()
-{
-	read -p 'Input Vout adjustment (-1.27~1.27: value in volts): ' voutAdj
-  if (( $(awk "BEGIN {print ($voutAdj >= -1.27 && $voutAdj <= 1.27)}") )); then
-    local adj=$(calc $voutAdj*100)
-    if (( $(awk "BEGIN {print ($adj < 0)}") )); then
-    	adj=$((255+$adj))
-    fi
-    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_ADJ_VOUT ${adj%.*}
-    local setting=$(printf 'Vout adjustment set to %.2fV!\n' $voutAdj)
-    log "$setting" && sleep 2
-  else
-    echo 'Please input from -1.27 to 1.27 ...' && sleep 2
-  fi
-}
-
-set_iout_adjustment()
-{
-	read -p 'Input Iout adjustment (-1.27~1.27: value in amps): ' ioutAdj
-  if (( $(awk "BEGIN {print ($ioutAdj >= -1.27 && $ioutAdj <= 1.27)}") )); then
-    local adj=$(calc $ioutAdj*100)
-    if (( $(awk "BEGIN {print ($adj < 0)}") )); then
-    	adj=$((255+$adj))
-    fi
-    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_ADJ_IOUT ${adj%.*}
-    local setting=$(printf 'Iout adjustment set to %.2fA!\n' $ioutAdj)
-    log "$setting" && sleep 2
   else
     echo 'Please input from -1.27 to 1.27 ...' && sleep 2
   fi
@@ -432,29 +401,11 @@ other_settings()
   local dload=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DUMMY_LOAD)
   printf ' [%d]\n' "$dload"
   echo -n '  [6] Vin adjustment'
-  local vinAdj=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_ADJ_VIN)
-  if [[ $vinAdj -gt 127 ]]; then
-  	vinAdj=$(calc $(($vinAdj-255))/100)
- 	else
- 		vinAdj=$(calc $(($vinAdj))/100)
-  fi
-  printf ' [%.2fV]\n' "$vinAdj"
+  printf ' [%s]\n' "$(format_value "$(get_adjustment $I2C_CONF_ADJ_VIN)" %sV)"
   echo -n '  [7] Vout adjustment'
-  local voutAdj=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_ADJ_VOUT)
-  if [[ $voutAdj -gt 127 ]]; then
-  	voutAdj=$(calc $(($voutAdj-255))/100)
- 	else
- 		voutAdj=$(calc $(($voutAdj))/100)
-  fi
-  printf ' [%.2fV]\n' "$voutAdj"
+  printf ' [%s]\n' "$(format_value "$(get_adjustment $I2C_CONF_ADJ_VOUT)" %sV)"
   echo -n '  [8] Iout adjustment'
-  local ioutAdj=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_ADJ_IOUT)
-  if [[ $ioutAdj -gt 127 ]]; then
-  	ioutAdj=$(calc $(($ioutAdj-255))/100)
- 	else
- 		ioutAdj=$(calc $(($ioutAdj))/100)
-  fi
-  printf ' [%.2fA]\n' "$ioutAdj"
+  printf ' [%s]\n' "$(format_value "$(get_adjustment $I2C_CONF_ADJ_IOUT)" %sA)"
   local optionCount=8;
   if [ $(($firmwareRev)) -ge 2 ]; then
     echo -n '  [9] Default ON delay'
@@ -470,9 +421,9 @@ other_settings()
       [3]* ) set_pulsing_interval;;
       [4]* ) set_white_led_duration;;
       [5]* ) set_dummy_load_duration;;
-      [6]* ) set_vin_adjustment;;
-      [7]* ) set_vout_adjustment;;
-      [8]* ) set_iout_adjustment;;
+      [6]* ) set_adjustment Vin $I2C_CONF_ADJ_VIN V volts;;
+      [7]* ) set_adjustment Vout $I2C_CONF_ADJ_VOUT V volts;;
+      [8]* ) set_adjustment Iout $I2C_CONF_ADJ_IOUT A amps;;
       [9]* ) set_default_on_delay;;
       * ) echo "Please choose from 1 to $optionCount";;
   esac

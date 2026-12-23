@@ -664,6 +664,27 @@ voltage_thresholds_ok()
   [ $1 -eq 255 ] || [ $2 -eq 255 ] || [ $(($2 - $1)) -ge $MIN_RECOVERY_GAP ]
 }
 
+# argument: value of an adjustment register (Vin, Vout or Iout); prints the adjustment in volts or amps, e.g. -0.05
+# (the register holds the adjustment in 0.01V or 0.01A as a signed byte, which the firmware reads as a signed char)
+adjustment_value()
+{
+  awk "BEGIN { v = $(($1)); if (v > 127) v -= 256; printf \"%.2f\", v / 100 }"
+}
+
+# argument: adjustment in volts or amps, from -1.27 to 1.27; prints the register value (0~255), rounded to 0.01
+adjustment_register_value()
+{
+  awk "BEGIN { v = $1 * 100; v = (v < 0) ? int(v - 0.5) : int(v + 0.5); if (v < 0) v += 256; print v + 0 }"
+}
+
+# argument: adjustment register (Vin, Vout or Iout); prints the adjustment in volts or amps, returns 1 if it can not be read
+get_adjustment()
+{
+  local reg
+  reg=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $1) || return 1
+  adjustment_value $reg
+}
+
 clear_low_voltage_threshold()
 {
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE 0xFF
