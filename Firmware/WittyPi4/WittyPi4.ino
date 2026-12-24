@@ -77,6 +77,8 @@
 #define ADDRESS_LM75B           0x48  // LM75B address in internal I2C bus
 #define ADDRESS_RTC             0x51  // PCF85063 address in internal I2C bus
 
+#define TEMPERATURE_UNKNOWN     (-128)  // LM75B can not be read (the temperatures it measures are -55~125)
+
 /*
  * I2C registers
  * 
@@ -736,9 +738,10 @@ void getOutputCurrent() {
 }
 
 
-// get temperature
+// get temperature, or TEMPERATURE_UNKNOWN if LM75B does not respond
 char getTemperature() {
-  return readFromDevice(ADDRESS_LM75B, I2C_LM75B_TEMPERATURE - I2C_LM75B_TEMPERATURE);
+  int data = readFromDevice(ADDRESS_LM75B, I2C_LM75B_TEMPERATURE - I2C_LM75B_TEMPERATURE);
+  return (data < 0) ? TEMPERATURE_UNKNOWN : data;
 }
 
 
@@ -1228,6 +1231,9 @@ void handleTemperatureActtonsIfNeeded() {
     skipTempShutdownCount ++;
   }
   char t = getTemperature();
+  if (t == TEMPERATURE_UNKNOWN) {
+    return;
+  }
   char ot = i2cReg[I2C_CONF_OVER_TEMP_POINT];
   char ht = i2cReg[I2C_CONF_BELOW_TEMP_POINT];
   if (t > ot) {
@@ -1296,13 +1302,15 @@ void turnOnIfPowerOff() {
 }
 
 
-// software I2C master read data from device on internal I2C bus
-byte readFromDevice(byte address, byte index) {
+// software I2C master read data from device on internal I2C bus, returns -1 if the device does not respond
+int readFromDevice(byte address, byte index) {
   softWireMaster.beginTransmission(address);
   softWireMaster.write(index);
   softWireMaster.requestFrom((int)address, 1);
-  byte data = softWireMaster.read();
-  softWireMaster.endTransmission();
+  int data = softWireMaster.read();
+  if (softWireMaster.endTransmission() != 0) {
+    data = -1;
+  }
   return data;
 }
 
@@ -1349,6 +1357,9 @@ void adjustRTCIfNeeded() {
   
     if (i2cReg[I2C_CONF_RTC_ENABLE_TC] == 1) {
       char t = getTemperature();
+      if (t == TEMPERATURE_UNKNOWN) {  // keep the present offset
+        return;
+      }
       char adj = 0;
       // same results as the previous floating-point formulas (rounded toward zero):
       //   t < 26:       (t - 26) * 0.126728111 = -(26 - t) * 55 / 434
