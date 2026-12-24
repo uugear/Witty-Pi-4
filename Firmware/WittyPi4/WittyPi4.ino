@@ -1011,7 +1011,8 @@ ISR (PCINT1_vect) {
   }
   
   if (systemUp != lastSystemUp) {
-    if (!ledIsOn && powerIsOn && !turningOff && !systemIsUp && systemUp == 1)  {  // system is up, PCINT8
+    // after a reboot, SYS_UP can arrive before the power cut delay ends
+    if (!ledIsOn && powerIsOn && !systemIsUp && systemUp == 1 && (!turningOff || cancelPowerCutIfRebooting()))  {  // system is up, PCINT8
       // clear the low-voltage shutdown flag when sys_up signal arrives
       updateRegister(I2C_LV_SHUTDOWN, 0);
     
@@ -1036,17 +1037,10 @@ ISR (TIM1_OVF_vect) {
     // cut the power after delay
     TCNT1 = getPowerCutPreloadTimer(true);
     forcePowerCutIfNeeded();
-    if (turningOff) {
-      if (turnOffFromTXD && (PINA & _BV(BIT_TX_UP))) {  // if it is rebooting
-        turningOff = false;
-        turnOffFromTXD = false;
-        updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
-        ledOn();
-      } else {  // cut the power and enter sleep
-        i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_SHUTDOWN;
-        cutPower();
-        sleep();
-      }
+    if (turningOff && !cancelPowerCutIfRebooting()) {  // cut the power and enter sleep
+      i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_SHUTDOWN;
+      cutPower();
+      sleep();
     }
   } else {
     TCNT1 = getPowerCutPreloadTimer(false);
@@ -1054,6 +1048,19 @@ ISR (TIM1_OVF_vect) {
   }
 
   currentSite = prevSite;
+}
+
+
+// if TXD went low but is high again, Raspberry Pi is rebooting: do not cut the power and return true
+// the white LED must stay off here, it uses the same pin as SYS_UP
+boolean cancelPowerCutIfRebooting() {
+  if (!turnOffFromTXD || !(PINA & _BV(BIT_TX_UP))) {
+    return false;
+  }
+  turningOff = false;
+  turnOffFromTXD = false;
+  updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
+  return true;
 }
 
 
