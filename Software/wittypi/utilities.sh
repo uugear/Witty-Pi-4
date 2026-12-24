@@ -185,6 +185,18 @@ is_mc_connected()
   fi
 }
 
+# argument: firmware ID (register 0); prints the Witty Pi model that the firmware is built for, e.g. "Witty Pi 4 L3V7",
+# or prints "Unknown" and returns 1 for an unknown ID
+get_wittypi_model()
+{
+  case $(($1)) in
+    38) echo 'Witty Pi 4';;
+    54) echo 'Witty Pi 4 Mini';;
+    55) echo 'Witty Pi 4 L3V7';;
+    *) echo 'Unknown'; return 1;;
+  esac
+}
+
 get_pi_model()
 {
   IFS= read -r -d '' model </proc/device-tree/model

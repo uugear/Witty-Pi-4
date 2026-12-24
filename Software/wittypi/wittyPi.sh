@@ -563,6 +563,14 @@ reset_data()
 
 # ask user for action
 while true; do
+  # output the model
+  if [ -n "$firmwareID" ]; then
+    model=$(get_wittypi_model $firmwareID) || model+=" (firmware ID $firmwareID)"
+    echo ">>> Model: $model"
+  else
+    echo '>>> Model: N/A'
+  fi
+
   # output temperature
   temperature='>>> Current temperature: '
   temperature+="$(get_temperature)"

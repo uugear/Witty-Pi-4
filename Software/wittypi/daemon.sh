@@ -89,7 +89,11 @@ if [ $has_mc == 1 ] ; then
   fi
   # print out firmware ID
   firmwareID=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_ID)
-  log "Firmware ID: $(format_value "$firmwareID" %s)"
+  if [ -n "$firmwareID" ]; then
+    log "Firmware ID: $firmwareID ($(get_wittypi_model $firmwareID))"
+  else
+    log 'Firmware ID: N/A'
+  fi
   # print out firmware revision
   firmwareRev=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_FW_REVISION)
   log "Firmware Revision: $(format_value "$firmwareRev" %s)"
