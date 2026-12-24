@@ -97,8 +97,8 @@ synchronize_with_network_time()
 {
   if $(has_internet) ; then
     log '  Internet detected, apply network time to system and Witty Pi...'
-    net_to_system
-    system_to_rtc
+    # do not write the system time to RTC if it was not set to the network time
+    net_to_system && system_to_rtc
   else
     log '  Internet not accessible, skip time synchronization.'
   fi

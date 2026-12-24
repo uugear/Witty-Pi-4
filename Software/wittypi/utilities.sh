@@ -358,15 +358,31 @@ clear_shutdown_time()
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2 0x00
 }
 
+# returns 0 if commands can be run with sudo now: if sudo needs a password (e.g. Raspberry Pi OS since 6.2), it asks for
+# it here, before a time is read, so the time is not set late by the time spent on the password prompt
+get_root_privilege()
+{
+  [ "$(id -u)" -eq 0 ] || sudo -v
+}
+
+# returns 1 if the system time is not changed
 net_to_system()
 {
+  if ! get_root_privilege; then
+    log '  Can not get root privilege, system time is not changed.'
+    return 1
+  fi
   local net_ts=$(get_network_timestamp)
   if [[ "$net_ts" != "-1" ]]; then
     log '  Applying network time to system...'
-    sudo date -u -s @$net_ts >/dev/null
+    if ! sudo date -u -s @$net_ts >/dev/null; then
+      log '  Failed to set the system time.'
+      return 1
+    fi
     log '  Done :-)'
   else
     log '  Can not get legit network time.'
+    return 1
   fi
 }
 
@@ -400,13 +416,20 @@ system_to_rtc()
 rtc_to_system()
 {
   log '  Writing RTC time to system...'
+  if ! get_root_privilege; then
+    log '  Can not get root privilege, system time is not changed.'
+    return 1
+  fi
   local rtc_ts=$(get_rtc_timestamp)
   if [ -z "$rtc_ts" ]; then
     log '  Can not read RTC time, system time is not changed.'
     return 1
   fi
   sudo timedatectl set-ntp 0 >/dev/null
-  sudo date -s @$rtc_ts >/dev/null
+  if ! sudo date -s @$rtc_ts >/dev/null; then
+    log '  Failed to set the system time.'
+    return 1
+  fi
   TIME_UNKNOWN=0
   log '  Done :-)'
 }
