@@ -1,0 +1,16 @@
+# systemd unit for the Witty Pi 4 daemon; install.sh replaces /home/pi/wittypi with the installation directory
+# and copies it to /etc/systemd/system/wittypi.service
+
+[Unit]
+Description=Witty Pi 4 daemon
+After=remote-fs.target
+
+[Service]
+Type=simple
+ExecStart=/home/pi/wittypi/daemon.sh
+# The daemon synchronizes the time, revises the schedule and sends SYS_UP once at startup, then waits for the
+# shutdown request: do not restart it, which would repeat all of these
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

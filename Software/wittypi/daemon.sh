@@ -10,6 +10,13 @@ cur_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # utilities
 . "$cur_dir/utilities.sh"
 
+# the log files belong to the user who installed the software: create them if they were deleted,
+# and give back the ones that root (this daemon) created in older versions
+for f in wittyPi.log schedule.log; do
+  prepare_log_file "$cur_dir/$f"
+  chown -h --reference="$cur_dir" "$cur_dir/$f" 2>/dev/null
+done
+
 TIME_UNKNOWN=1
 log "Witty Pi daemon (v${SOFTWARE_VERSION}) is started."
 
@@ -58,62 +65,74 @@ if [ $has_mc == 1 ] ; then
 
   # log the I2C_CONF_RTC_OFFSET
   offset=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RTC_OFFSET)
-  log "RTC offset register has value $offset"
+  log "RTC offset register has value $(format_value "$offset" %s)"
 
   # make sure register I2C_RTC_CTRL1 is 0
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_CTRL1 0
   
   # synchronize system and RTC time
-  if [ $(rtc_has_bad_time) == 1 ]; then
+  bad_time=$(rtc_has_bad_time)
+  if [ "$bad_time" == 1 ]; then
     log 'RTC has bad time, write system time into RTC'
     system_to_rtc
-  else
+  elif [ "$bad_time" == 0 ]; then
     log 'Seems RTC has good time, write RTC time into system'
     rtc_to_system
+  else
+    log 'Can not read RTC, skip time synchronization'
   fi
 
   # check if system was shut down because of low-voltage
   recovery=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LV_SHUTDOWN)
-  if [ $recovery == '0x01' ]; then
+  if [ "$recovery" == '0x01' ]; then
     log 'System was previously shut down because of low-voltage.'
   fi
   # print out firmware ID
   firmwareID=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_ID)
-  log "Firmware ID: $firmwareID"
+  if [ -n "$firmwareID" ]; then
+    log "Firmware ID: $firmwareID ($(get_wittypi_model $firmwareID))"
+  else
+    log 'Firmware ID: N/A'
+  fi
   # print out firmware revision
   firmwareRev=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_FW_REVISION)
-  log "Firmware Revison: $firmwareRev"
+  log "Firmware Revision: $(format_value "$firmwareRev" %s)"
+  # print out the MCU reset flags, start count and latest power cut
+  if [ $(($firmwareRev)) -ge 8 ]; then
+    diagnostics=$(get_mcu_diagnostics) || diagnostics='Can not read the MCU diagnostic registers.'
+    log "$diagnostics"
+  fi
   # print out current voltages and current
-  vout=$(get_output_voltage)
-  iout=$(get_output_current)
-  if [ $(get_power_mode) -eq 0 ]; then
-    log "Current Vout=${vout}V, Iout=${iout}A"
+  vout=$(format_value "$(get_output_voltage)" %sV)
+  iout=$(format_value "$(get_output_current)" %sA)
+  if [ "$(get_power_mode)" == 0 ]; then
+    log "Current Vout=$vout, Iout=$iout"
   else
-    vin=$(get_input_voltage)
-    log "Current Vin=${vin}V, Vout=${vout}V, Iout=${iout}A"
+    vin=$(format_value "$(get_input_voltage)" %sV)
+    log "Current Vin=$vin, Vout=$vout, Iout=$iout"
+  fi
+
+  # warn if the recovery voltage threshold is too close to the low voltage threshold (Witty Pi 4 and Mini;
+  # the thresholds may have been set before this check existed, or by other software)
+  if [ -n "$firmwareID" ] && [ $(($firmwareID)) -ne 55 ]; then
+    low=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE)
+    rec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE)
+    if [ -n "$low" ] && [ -n "$rec" ] && ! voltage_thresholds_ok $(($low)) $(($rec)); then
+      log "$(printf 'Warning: recovery voltage threshold %.1fV is less than %.1fV above low voltage threshold %.1fV, the voltage drop under load may turn the Raspberry Pi on and off repeatedly.' $(calc $(($rec))/10) $(calc $MIN_RECOVERY_GAP/10) $(calc $(($low))/10))"
+    fi
   fi
 
   # if temperature sensor thresholds are not set, set them now
   btp=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_POINT)
   otp=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_POINT)
-  if [ $btp == '0x00' ] && [ $otp == '0x00' ]; then
+  if [ "$btp" == '0x00' ] && [ "$otp" == '0x00' ]; then
     i2cset -y 0x01 $I2C_MC_ADDRESS $I2C_LM75B_THYST 0x004b w
     i2cset -y 0x01 $I2C_MC_ADDRESS $I2C_LM75B_TOS 0x0050 w
   fi
 fi
 
-# check and clear alarm flags
+# clear alarm flags (the startup reason below tells whether the startup was scheduled)
 if [ $has_mc == 1 ] ; then
-  flag1=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_FLAG_ALARM1)
-  flag2=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_FLAG_ALARM2)
-  if [ "$flag1" == "1" ]; then
-    # woke up by alarm 1 (startup)
-    log 'System startup as scheduled.'
-  elif [ "$flag2" == "1" ] ; then
-    # woke up by alarm 2 (shutdown), turn it off immediately, this should never happen
-    log 'Seems I was unexpectedly woken up by shutdown alarm, must go back to sleep...'
-    do_shutdown $HALT_PIN $has_mc
-  fi
   clear_alarm_flags
 
   reason=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_ACTION_REASON)
@@ -141,7 +160,7 @@ if [ $has_mc == 1 ] ; then
   elif [ "$reason" == $REASON_GUARANTEED_WAKE ]; then
     log 'System starts up because guaranteed wake is triggered.'
   else
-    log "Unknown/incorrect startup reason: $reason"
+    log "Unknown/incorrect startup reason: $(format_value "$reason" %s)"
   fi
 
 else
@@ -169,16 +188,19 @@ while [ $counter -lt 5 ]; do  # increase this value if it needs more time
 done
 
 # run beforeScript.sh
+prepare_log_file "$cur_dir/wittyPi.log"
 "$cur_dir/beforeScript.sh" >> "$cur_dir/wittyPi.log" 2>&1
 
 # run schedule script
 if [ $has_mc == 1 ] ; then
+  prepare_log_file "$cur_dir/schedule.log"
   "$cur_dir/runScript.sh" 0 revise >> "$cur_dir/schedule.log" &
 else
   log 'Witty Pi is not connected, skip schedule script...'
 fi
 
 # run afterStartup.sh
+prepare_log_file "$cur_dir/wittyPi.log"
 "$cur_dir/afterStartup.sh" >> "$cur_dir/wittyPi.log" 2>&1
 
 # indicates system is up
@@ -207,7 +229,7 @@ if [ $has_mc == 1 ] ; then
   elif [ "$reason" == $REASON_LOW_VOLTAGE ]; then
     vin=$(get_input_voltage)
     vlow=$(get_low_voltage_threshold)
-    log "Shutting down system because input voltge is too low: Vin=${vin}V, Vlow=${vlow}"
+    log "Shutting down system because input voltage is too low: Vin=$(format_value "$vin" %sV), Vlow=$(format_value "$vlow" %s)"
   elif [ "$reason" == $REASON_OVER_TEMPERATURE ]; then
     log 'Shutting down system because over temperature.'
     log "$(get_temperature)"
@@ -215,13 +237,14 @@ if [ $has_mc == 1 ] ; then
     log 'Shutting down system because below temperature.'
     log "$(get_temperature)"
   else
-    log "Unknown/incorrect shutdown reason: $reason"
+    log "Unknown/incorrect shutdown reason: $(format_value "$reason" %s)"
   fi
 else
   log 'Witty Pi is not connected, skip I2C communications...'
 fi
 
 # run beforeShutdown.sh
+prepare_log_file "$cur_dir/wittyPi.log"
 "$cur_dir/beforeShutdown.sh" >> "$cur_dir/wittyPi.log" 2>&1
 
 # shutdown Raspberry Pi

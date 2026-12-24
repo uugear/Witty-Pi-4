@@ -4,7 +4,18 @@
 # This script provides some useful utility functions
 #
 
-export LC_ALL=en_GB.UTF-8
+# use a UTF-8 locale with "." as the decimal point (for printf, and the symbols in the menus): en_GB.UTF-8, which
+# install.sh installs, or C.UTF-8 if en_GB.UTF-8 is not available (e.g. on a system set up differently); naming a
+# missing locale in LC_ALL would leave the user's locale in effect, where printf may expect "," (e.g. nl_NL)
+_locales=$(locale -a 2>/dev/null)
+if grep -qix 'en_gb\.utf-\?8' <<< "$_locales"; then
+  export LC_ALL=en_GB.UTF-8
+elif grep -qix 'c\.utf-\?8' <<< "$_locales"; then
+  export LC_ALL=C.UTF-8
+else
+  export LC_ALL=C
+fi
+unset _locales
 
 if [ -z ${I2C_MC_ADDRESS+x} ]; then
   readonly I2C_MC_ADDRESS=0x08
@@ -24,6 +35,12 @@ if [ -z ${I2C_MC_ADDRESS+x} ]; then
   readonly I2C_ALARM2_TRIGGERED=10
   readonly I2C_ACTION_REASON=11
   readonly I2C_FW_REVISION=12
+  readonly I2C_RESET_FLAGS=13         # firmware revision 8 or later
+  readonly I2C_POWER_CUT_REASON=14    # firmware revision 8 or later
+  readonly I2C_START_COUNT=15         # firmware revision 8 or later
+
+  # the recovery voltage threshold must be at least this much above the low voltage threshold (in 0.1V)
+  readonly MIN_RECOVERY_GAP=5
 
   readonly I2C_CONF_ADDRESS=16
   readonly I2C_CONF_DEFAULT_ON=17
@@ -119,7 +136,7 @@ if [ -z ${I2C_MC_ADDRESS+x} ]; then
 
   TIME_UNKNOWN=0
 
-  SOFTWARE_VERSION='4.23'
+  SOFTWARE_VERSION='4.24'
 fi
 
 
@@ -168,6 +185,18 @@ is_mc_connected()
   fi
 }
 
+# argument: firmware ID (register 0); prints the Witty Pi model that the firmware is built for, e.g. "Witty Pi 4 L3V7",
+# or prints "Unknown" and returns 1 for an unknown ID
+get_wittypi_model()
+{
+  case $(($1)) in
+    38) echo 'Witty Pi 4';;
+    54) echo 'Witty Pi 4 Mini';;
+    55) echo 'Witty Pi 4 L3V7';;
+    *) echo 'Unknown'; return 1;;
+  esac
+}
+
 get_pi_model()
 {
   IFS= read -r -d '' model </proc/device-tree/model
@@ -199,9 +228,11 @@ get_sys_timestamp()
   echo $(date +%s)
 }
 
+# prints 1 if RTC has bad time (year 0), otherwise 0; prints nothing and returns 1 if RTC can not be read
 rtc_has_bad_time()
 {
-  year=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_YEARS)
+  local year
+  year=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_YEARS) || return 1
   if [[ $year -eq 0 ]]; then
     echo 1
   else
@@ -209,15 +240,23 @@ rtc_has_bad_time()
   fi
 }
 
+# prints RTC time as Unix timestamp; prints nothing and returns 1 if RTC can not be read
 get_rtc_timestamp()
 {
-  sec=$(bcd2dec $((0x7F&$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_SECONDS))))
-  min=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_MINUTES))
-  hour=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_HOURS))
-  date=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_DAYS))
-  month=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_MONTHS))
-  year=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_YEARS))
-  echo $(date --date="$year-$month-$date $hour:$min:$sec" +%s)
+  local sec min hour date month year
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_SECONDS) || return 1
+  min=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_MINUTES) || return 1
+  hour=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_HOURS) || return 1
+  date=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_DAYS) || return 1
+  month=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_MONTHS) || return 1
+  year=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_YEARS) || return 1
+  sec=$(bcd2dec $((0x7F&$sec)))
+  min=$(bcd2dec $min)
+  hour=$(bcd2dec $hour)
+  date=$(bcd2dec $date)
+  month=$(bcd2dec $month)
+  year=$(bcd2dec $year)
+  date --date="$year-$month-$date $hour:$min:$sec" +%s
 }
 
 get_rtc_time()
@@ -257,25 +296,27 @@ hex2dec()
   printf "%d" $1
 }
 
+# prints the startup time (Alarm1) as "dd HH:MM:SS", "00 00:00:00" if it is not set;
+# prints nothing and returns 1 if it can not be read
 get_startup_time()
 {
-  sec=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1))
-  min=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1))
-  hour=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1))
-  date=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1))
-  printf '%02d %02d:%02d:%02d\n' $date $hour $min $sec
+  local sec min hour date
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1) || return 1
+  min=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1) || return 1
+  hour=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1) || return 1
+  date=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1) || return 1
+  printf '%02d %02d:%02d:%02d\n' $(bcd2dec $date) $(bcd2dec $hour) $(bcd2dec $min) $(bcd2dec $sec)
 }
 
+# arguments: date, hour, minute, second; returns 1 if a register can not be written
 set_startup_time()
 {
-  sec=$(dec2bcd $4)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1 $sec
-  min=$(dec2bcd $3)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1 $min
-  hour=$(dec2bcd $2)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1 $hour
-  date=$(dec2bcd $1)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1 $date
+  local failed=0
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1 $(dec2bcd $4) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1 $(dec2bcd $3) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1 $(dec2bcd $2) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1 $(dec2bcd $1) || failed=1
+  return $failed
 }
 
 clear_startup_time()
@@ -286,25 +327,27 @@ clear_startup_time()
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1 0x00
 }
 
+# prints the shutdown time (Alarm2) as "dd HH:MM:SS", "00 00:00:00" if it is not set;
+# prints nothing and returns 1 if it can not be read
 get_shutdown_time()
 {
-  sec=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2))
-  min=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2))
-  hour=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2))
-  date=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2))
-  printf '%02d %02d:%02d:%02d\n' $date $hour $min $sec
+  local sec min hour date
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2) || return 1
+  min=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2) || return 1
+  hour=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2) || return 1
+  date=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2) || return 1
+  printf '%02d %02d:%02d:%02d\n' $(bcd2dec $date) $(bcd2dec $hour) $(bcd2dec $min) $(bcd2dec $sec)
 }
 
+# arguments: date, hour, minute, second; returns 1 if a register can not be written
 set_shutdown_time()
 {
-  sec=$(dec2bcd $4)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2 $sec
-  min=$(dec2bcd $3)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2 $min
-  hour=$(dec2bcd $2)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2 $hour
-  date=$(dec2bcd $1)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2 $date
+  local failed=0
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2 $(dec2bcd $4) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2 $(dec2bcd $3) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2 $(dec2bcd $2) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2 $(dec2bcd $1) || failed=1
+  return $failed
 }
 
 clear_shutdown_time()
@@ -330,6 +373,7 @@ net_to_system()
 system_to_rtc()
 {
   log '  Writing system time to RTC...'
+  local failed=0
   local sys_ts=$(get_sys_timestamp)
   local sec=$(date -d @$sys_ts +%S)
   local min=$(date -d @$sys_ts +%M)
@@ -338,14 +382,18 @@ system_to_rtc()
   local date=$(date -d @$sys_ts +%d)
   local month=$(date -d @$sys_ts +%m)
   local year=$(date -d @$sys_ts +%y)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 58 $(dec2bcd $sec)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 59 $(dec2bcd $min)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 60 $(dec2bcd $hour)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 61 $(dec2bcd $date)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 62 $(dec2bcd $day)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 63 $(dec2bcd $month)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 64 $(dec2bcd $year)
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 58 $(dec2bcd $sec) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 59 $(dec2bcd $min) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 60 $(dec2bcd $hour) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 61 $(dec2bcd $date) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 62 $(dec2bcd $day) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 63 $(dec2bcd $month) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS 64 $(dec2bcd $year) || failed=1
   TIME_UNKNOWN=2
+  if [ $failed -ne 0 ]; then
+    log '  Failed to write system time to RTC.'
+    return 1
+  fi
   log '  Done :-)'
 }
 
@@ -353,6 +401,10 @@ rtc_to_system()
 {
   log '  Writing RTC time to system...'
   local rtc_ts=$(get_rtc_timestamp)
+  if [ -z "$rtc_ts" ]; then
+    log '  Can not read RTC time, system time is not changed.'
+    return 1
+  fi
   sudo timedatectl set-ntp 0 >/dev/null
   sudo date -s @$rtc_ts >/dev/null
   TIME_UNKNOWN=0
@@ -377,6 +429,17 @@ current_timestamp()
 
 wittypi_home="`dirname \"$0\"`"
 wittypi_home="`( cd \"$wittypi_home\" && pwd )`"
+
+# argument: log file; if it does not exist (e.g. deleted by the user), creates it with the owner and group of its
+# directory, so the user who installed the software can still write it after root (e.g. the daemon) created it
+prepare_log_file()
+{
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    touch "$1" 2>/dev/null && chown -h --reference="$(dirname "$1")" "$1" 2>/dev/null
+  fi
+  return 0
+}
+
 log2file()
 {
   local datetime='[xxxx-xx-xx xx:xx:xx]'
@@ -386,7 +449,8 @@ log2file()
     datetime=$(date +'<%Y-%m-%d %H:%M:%S>')
   fi
   local msg="$datetime $1"
-  echo $msg >> $wittypi_home/wittyPi.log
+  prepare_log_file "$wittypi_home/wittyPi.log"
+  echo $msg >> "$wittypi_home/wittyPi.log"
 }
 
 log()
@@ -399,6 +463,8 @@ log()
   log2file "$1"
 }
 
+# reads a byte (retries up to 3 times); prints it like 0x1f, or prints nothing and returns 1 if all attempts failed
+# (the error goes to the log file and stderr, never to stdout where it would be taken as the value)
 i2c_read()
 {
   local retry=0
@@ -411,7 +477,8 @@ i2c_read()
   else
     retry=$(( $retry + 1 ))
     if [ $retry -eq 4 ] ; then
-      log "I2C read $1 $2 $3 failed (result=$result), and no more retry."
+      log "I2C read $1 $2 $3 failed (result=$result), and no more retry." >&2
+      return 1
     else
       sleep 1
       log2file "I2C read $1 $2 $3 failed (result=$result), retrying $retry ..."
@@ -420,6 +487,7 @@ i2c_read()
   fi
 }
 
+# writes a byte and reads it back (retries up to 3 times); returns 1 if all attempts failed
 i2c_write()
 {
   local retry=0
@@ -431,7 +499,8 @@ i2c_write()
   if [ "$result" != $(dec2hex "$4") ] ; then
     retry=$(( $retry + 1 ))
     if [ $retry -eq 4 ] ; then
-      log "I2C write $1 $2 $3 $4 failed (result=$result), and no more retry."
+      log "I2C write $1 $2 $3 $4 failed (result=$result), and no more retry." >&2
+      return 1
     else
       sleep 1
       log2file "I2C write $1 $2 $3 $4 failed (result=$result), retrying $retry ..."
@@ -440,28 +509,69 @@ i2c_write()
   fi
 }
 
+# prints the temperature in Celsius and Fahrenheit; prints N/A and returns 1 if it can not be read in 10 attempts
 get_temperature()
 {
-  local data=$(i2cget -y $I2C_BUS $I2C_MC_ADDRESS $I2C_LM75B_TEMPERATURE w)
-
-  #if [[ $data =~ ^0x[0-9a-fA-F]{4}$ && $data != 0xffff ]]; then
-  if [[ $data =~ ^0x[0-9a-fA-F]{4}$ ]]; then
-    data=$(( ((($data&0xFF)<<8)|(($data&0xFF00)>>8))>>5 ))
-    if [[ $data -ge 0x400 ]] ; then
-      data=$(( ($data&0x3FF)-1024 ))
+  local data
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    data=$(i2cget -y $I2C_BUS $I2C_MC_ADDRESS $I2C_LM75B_TEMPERATURE w)
+    if [[ $data =~ ^0x[0-9a-fA-F]{4}$ ]]; then
+      data=$(( ((($data&0xFF)<<8)|(($data&0xFF00)>>8))>>5 ))
+      if [[ $data -ge 0x400 ]] ; then
+        data=$(( ($data&0x3FF)-1024 ))
+      fi
+      local c=$(calc $data*0.125)
+      echo -n "$c$(echo $'\xc2\xb0'C)"
+      if hash awk 2>/dev/null; then
+        local f=$(awk "BEGIN { print $c*1.8+32 }")
+        echo " / $f$(echo $'\xc2\xb0'F)"
+      else
+        echo ''
+      fi
+      return 0
     fi
-    local c=$(calc $data*0.125)
-    echo -n "$c$(echo $'\xc2\xb0'C)"
-    if hash awk 2>/dev/null; then
-      local f=$(awk "BEGIN { print $c*1.8+32 }")
-      echo " / $f$(echo $'\xc2\xb0'F)"
-    else
-      echo ''
-    fi
-  else
     sleep 0.1
-    get_temperature
+  done
+  log2file "I2C read temperature failed (result=$data)"
+  echo 'N/A'
+  return 1
+}
+
+# prints the value with the printf format (e.g. %.2fV), or N/A if the value is empty (could not be read)
+format_value()
+{
+  if [ -z "$1" ]; then
+    echo 'N/A'
+  else
+    printf "$2" "$1"
   fi
+}
+
+# describes the reset flags, start count and latest power cut of the MCU (firmware revision 8 or later);
+# prints nothing and returns 1 if a register can not be read
+get_mcu_diagnostics()
+{
+  local flags reason count
+  flags=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RESET_FLAGS) || return 1
+  reason=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_POWER_CUT_REASON) || return 1
+  count=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_START_COUNT) || return 1
+  local causes=''
+  (( flags & 0x01 )) && causes+=', power-on'
+  (( flags & 0x02 )) && causes+=', external reset'
+  (( flags & 0x04 )) && causes+=', brown-out'
+  if (( flags & 0x08 )); then
+    # the code section that was running when the watchdog reset the MCU (SITE_xxx in the firmware)
+    local sites=('main program' 'white LED' 'power mode' 'low voltage detection' 'temperature actions'
+                 'RTC alarms' 'RTC offset adjustment' 'delayed startup alarm' 'I2C read' 'I2C write' 'TXD'
+                 'button or SYS_UP' 'power cut delay')
+    local site=$(( (flags >> 4) & 0x0F ))
+    causes+=", watchdog in ${sites[$site]:-unknown section $site}"
+  fi
+  causes=${causes#, }
+  local cuts=('none' 'MCU start-up' 'shutdown completed' 'forced by long press')
+  local cut=${cuts[$(( reason ))]:-unknown ($reason)}
+  echo "MCU reset flags: $flags (${causes:-none}), MCU start count: $(( count )), latest power cut: $cut"
 }
 
 clear_alarm_flags()
@@ -504,8 +614,8 @@ do_shutdown()
 
 schedule_script_interrupted()
 {
-  local startup_time=$(get_startup_time)
-  local shutdown_time=$(get_shutdown_time)
+  local startup_time shutdown_time
+  startup_time=$(get_startup_time) && shutdown_time=$(get_shutdown_time) || return 1
   if [ "$startup_time" != '00 00:00:00' ] && [ "$shutdown_time" != '00 00:00:00' ] ; then
     local st_timestamp=$(date --date="$(date +%Y-%m-)$startup_time" +%s)
     local sd_timestamp=$(date --date="$(date +%Y-%m-)$shutdown_time" +%s)
@@ -517,36 +627,42 @@ schedule_script_interrupted()
   return 1
 }
 
+# the getters below print nothing and return 1 if a register can not be read
 get_power_mode()
 {
-  local mode=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_POWER_MODE)
+  local mode
+  mode=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_POWER_MODE) || return 1
   echo $(($mode))
 }
 
 get_input_voltage()
 {
-  local i=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_IN_I)
-  local d=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_IN_D)
+  local i d
+  i=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_IN_I) || return 1
+  d=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_IN_D) || return 1
   calc $(($i))+$(($d))/100
 }
 
 get_output_voltage()
 {
-  local i=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_OUT_I)
-  local d=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_OUT_D)
+  local i d
+  i=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_OUT_I) || return 1
+  d=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_VOLTAGE_OUT_D) || return 1
   calc $(($i))+$(($d))/100
 }
 
 get_output_current()
 {
-  local i=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CURRENT_OUT_I)
-  local d=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CURRENT_OUT_D)
+  local i d
+  i=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CURRENT_OUT_I) || return 1
+  d=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CURRENT_OUT_D) || return 1
   calc $(($i))+$(($d))/100
 }
 
 get_low_voltage_threshold()
 {
-  local lowVolt=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE)
+  local lowVolt
+  lowVolt=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE) || return 1
   if [ $(($lowVolt)) == 255 ]; then
     lowVolt='disabled'
   else
@@ -558,7 +674,8 @@ get_low_voltage_threshold()
 
 get_recovery_voltage_threshold()
 {
-  local recVolt=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE)
+  local recVolt
+  recVolt=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE) || return 1
   if [ $(($recVolt)) == 255 ]; then
     recVolt='disabled'
   else
@@ -578,6 +695,35 @@ set_recovery_voltage_threshold()
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_RECOVERY_VOLTAGE $1
 }
 
+# arguments: low voltage and recovery voltage thresholds as register values (in 0.1V, 255 = disabled);
+# returns 1 if both are enabled and the recovery voltage is less than MIN_RECOVERY_GAP above the low voltage,
+# where the voltage drop under load could turn the Raspberry Pi on and off repeatedly (Witty Pi 4 and Mini)
+voltage_thresholds_ok()
+{
+  [ $1 -eq 255 ] || [ $2 -eq 255 ] || [ $(($2 - $1)) -ge $MIN_RECOVERY_GAP ]
+}
+
+# argument: value of an adjustment register (Vin, Vout or Iout); prints the adjustment in volts or amps, e.g. -0.05
+# (the register holds the adjustment in 0.01V or 0.01A as a signed byte, which the firmware reads as a signed char)
+adjustment_value()
+{
+  awk "BEGIN { v = $(($1)); if (v > 127) v -= 256; printf \"%.2f\", v / 100 }"
+}
+
+# argument: adjustment in volts or amps, from -1.27 to 1.27; prints the register value (0~255), rounded to 0.01
+adjustment_register_value()
+{
+  awk "BEGIN { v = $1 * 100; v = (v < 0) ? int(v - 0.5) : int(v + 0.5); if (v < 0) v += 256; print v + 0 }"
+}
+
+# argument: adjustment register (Vin, Vout or Iout); prints the adjustment in volts or amps, returns 1 if it can not be read
+get_adjustment()
+{
+  local reg
+  reg=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $1) || return 1
+  adjustment_value $reg
+}
+
 clear_low_voltage_threshold()
 {
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_LOW_VOLTAGE 0xFF
@@ -590,12 +736,16 @@ clear_recovery_voltage_threshold()
 
 get_over_temperature_action()
 {
-  hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_ACTION)
+  local a
+  a=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_ACTION) || return 1
+  hex2dec $a
 }
 
 get_over_temperature_point()
 {
-  local t=$(hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_TOS))
+  local t
+  t=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_TOS) || return 1
+  t=$(hex2dec $t)
   if [ $(($t>127)) == '1' ]; then
     t=$(($t-256))
   fi
@@ -604,12 +754,16 @@ get_over_temperature_point()
 
 get_below_temperature_action()
 {
-  hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_ACTION)
+  local a
+  a=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_ACTION) || return 1
+  hex2dec $a
 }
 
 get_below_temperature_point()
 {
-  local t=$(hex2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_THYST))
+  local t
+  t=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_THYST) || return 1
+  t=$(hex2dec $t)
   if [ $(($t>127)) == '1' ]; then
     t=$(($t-256))
   fi
@@ -619,7 +773,10 @@ get_below_temperature_point()
 over_temperature_action()
 {
   if [ $# -eq 0 ]; then
-    over_temperature_action $(get_over_temperature_action) $(get_over_temperature_point)
+    # prints nothing and returns 1 if the action or the temperature point can not be read
+    local action point
+    action=$(get_over_temperature_action) && point=$(get_over_temperature_point) || return 1
+    over_temperature_action $action $point
   else
     local action='None'
     if [ "$1" == '1' ]; then
@@ -636,7 +793,10 @@ over_temperature_action()
 below_temperature_action()
 {
   if [ $# -eq 0 ]; then
-    below_temperature_action $(get_below_temperature_action) $(get_below_temperature_point)
+    # prints nothing and returns 1 if the action or the temperature point can not be read
+    local action point
+    action=$(get_below_temperature_action) && point=$(get_below_temperature_point) || return 1
+    below_temperature_action $action $point
   else
     local action='None'
     if [ "$1" == '1' ]; then
@@ -685,6 +845,10 @@ clear_below_temperature_action()
 check_sys_and_rtc_time()
 {
   local rtc_ts=$(get_rtc_timestamp)
+  if [ -z "$rtc_ts" ]; then
+    echo '[Warning] Can not read RTC time to check if it is synchronized with system time.'
+    return
+  fi
   local sys_ts=$(get_sys_timestamp)
   local delta=$((rtc_ts-sys_ts))
   if [ "${delta#-}" -gt 10 ]; then

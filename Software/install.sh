@@ -89,14 +89,20 @@ else
   apt install -y i2c-tools || ((ERR++))
 fi
 
-# make sure en_GB.UTF-8 locale is installed
+# make sure en_GB.UTF-8 locale is installed (the scripts use C.UTF-8 if it is not available)
 echo '>>> Make sure en_GB.UTF-8 locale is installed'
-locale_commentout=$(sed -n 's/\(#\).*en_GB.UTF-8 UTF-8/1/p' /etc/locale.gen)
-if [[ $locale_commentout -ne 1 ]]; then
+if locale -a 2>/dev/null | grep -qix 'en_gb\.utf-\?8'; then
   echo 'Seems en_GB.UTF-8 locale has been installed, skip this step.'
-else
-  sed -i.bak 's/^.*\(en_GB.UTF-8[[:blank:]]\+UTF-8\)/\1/' /etc/locale.gen
+elif [ -f /etc/locale.gen ]; then
+  if grep -q 'en_GB\.UTF-8[[:blank:]]\+UTF-8' /etc/locale.gen; then
+    sed -i.bak 's/^.*\(en_GB.UTF-8[[:blank:]]\+UTF-8\)/\1/' /etc/locale.gen
+  else
+    cp /etc/locale.gen /etc/locale.gen.bak
+    echo 'en_GB.UTF-8 UTF-8' >> /etc/locale.gen
+  fi
   locale-gen
+else
+  echo 'Can not find /etc/locale.gen, en_GB.UTF-8 locale is not installed (C.UTF-8 will be used instead).'
 fi
 
 # install wiringPi
@@ -131,15 +137,28 @@ if [ $ERR -eq 0 ]; then
     wget https://www.uugear.com/repo/WittyPi4/LATEST -O wittyPi.zip || ((ERR++))
     unzip wittyPi.zip -d wittypi || ((ERR++))
     cd wittypi
+    # unzip restores the permissions stored in the zip, which may make files writable by every user, while the
+    # daemon runs the scripts as root (the log files below are created afterwards, writable by their owner)
+    chmod -R go-w . || ((ERR++))
     chmod +x wittyPi.sh
     chmod +x daemon.sh
     chmod +x runScript.sh
     chmod +x beforeScript.sh
     chmod +x afterStartup.sh
     chmod +x beforeShutdown.sh
-    sed -e "s#/home/pi/wittypi#$DIR#g" init.sh >/etc/init.d/wittypi
-    chmod +x /etc/init.d/wittypi
-    update-rc.d wittypi defaults || ((ERR++))
+    # run the daemon as a systemd service; remove the SysV init script used before V4.24, if any
+    if [ -f /etc/init.d/wittypi ]; then
+      update-rc.d -f wittypi remove
+      rm -f /etc/init.d/wittypi
+    fi
+    # (the redirection creates the target even if sed fails: do not leave an empty unit behind)
+    if sed -e "s#/home/pi/wittypi#$DIR#g" wittypi.service >/etc/systemd/system/wittypi.service; then
+      systemctl daemon-reload || ((ERR++))
+      systemctl enable wittypi.service || ((ERR++))
+    else
+      rm -f /etc/systemd/system/wittypi.service
+      ((ERR++))
+    fi
     touch wittyPi.log
     touch schedule.log
     cd ..
