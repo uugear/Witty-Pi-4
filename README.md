@@ -54,13 +54,13 @@ The output files are written to `Firmware/build/`:
 - `WittyPi4_Mini_RevN.hex`
 - `WittyPi4_L3V7_RevN.hex`
 
-where `N` is the `FIRMWARE_REVISION` value in the source code. The script also verifies that the Witty Pi 4 and Witty Pi 4 Mini images differ only in the firmware ID, and prints the SHA-256 checksums of the output files.
+where `N` is the `FIRMWARE_REVISION` value in the source code. The script also prints the SHA-256 checksums of the output files.
 
 If Arduino IDE or its data folder is not at the default location, set `ARDUINO_IDE` and/or `ARDUINO_DATA`, for example:
 
     ARDUINO_IDE=/opt/arduino-1.8.19 ARDUINO_DATA=~/.arduino15 ./build.sh
 
-Do not uncomment the `#define WP4_PRODUCT` lines when using `build.sh`: the script defines the product itself, and its check will fail if the definition in the source code overrides it.
+Do not uncomment the `#define WP4_PRODUCT` lines when using `build.sh`: the script defines the product itself, and a definition in the source code would override it, so all three files would be built for the same board.
 
 #### Upload the Firmware
 
