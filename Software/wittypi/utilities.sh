@@ -406,6 +406,17 @@ current_timestamp()
 
 wittypi_home="`dirname \"$0\"`"
 wittypi_home="`( cd \"$wittypi_home\" && pwd )`"
+
+# argument: log file; if it does not exist (e.g. deleted by the user), creates it with the owner and group of its
+# directory, so the user who installed the software can still write it after root (e.g. the daemon) created it
+prepare_log_file()
+{
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    touch "$1" 2>/dev/null && chown -h --reference="$(dirname "$1")" "$1" 2>/dev/null
+  fi
+  return 0
+}
+
 log2file()
 {
   local datetime='[xxxx-xx-xx xx:xx:xx]'
@@ -415,7 +426,8 @@ log2file()
     datetime=$(date +'<%Y-%m-%d %H:%M:%S>')
   fi
   local msg="$datetime $1"
-  echo $msg >> $wittypi_home/wittyPi.log
+  prepare_log_file "$wittypi_home/wittyPi.log"
+  echo $msg >> "$wittypi_home/wittyPi.log"
 }
 
 log()

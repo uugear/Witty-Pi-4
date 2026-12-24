@@ -200,6 +200,7 @@ choose_schedule_script()
       log "  Copying \"${script##*/}\" to \"schedule.wpi\"..."
       cp ${script} "$my_dir/schedule.wpi"
       log '  Running the script...'
+      prepare_log_file "$my_dir/schedule.log"
       . "$my_dir/runScript.sh" | tee -a "$my_dir/schedule.log"
       log '  Done :-)'
     else

@@ -10,6 +10,13 @@ cur_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # utilities
 . "$cur_dir/utilities.sh"
 
+# the log files belong to the user who installed the software: create them if they were deleted,
+# and give back the ones that root (this daemon) created in older versions
+for f in wittyPi.log schedule.log; do
+  prepare_log_file "$cur_dir/$f"
+  chown -h --reference="$cur_dir" "$cur_dir/$f" 2>/dev/null
+done
+
 TIME_UNKNOWN=1
 log "Witty Pi daemon (v${SOFTWARE_VERSION}) is started."
 
@@ -177,16 +184,19 @@ while [ $counter -lt 5 ]; do  # increase this value if it needs more time
 done
 
 # run beforeScript.sh
+prepare_log_file "$cur_dir/wittyPi.log"
 "$cur_dir/beforeScript.sh" >> "$cur_dir/wittyPi.log" 2>&1
 
 # run schedule script
 if [ $has_mc == 1 ] ; then
+  prepare_log_file "$cur_dir/schedule.log"
   "$cur_dir/runScript.sh" 0 revise >> "$cur_dir/schedule.log" &
 else
   log 'Witty Pi is not connected, skip schedule script...'
 fi
 
 # run afterStartup.sh
+prepare_log_file "$cur_dir/wittyPi.log"
 "$cur_dir/afterStartup.sh" >> "$cur_dir/wittyPi.log" 2>&1
 
 # indicates system is up
@@ -230,6 +240,7 @@ else
 fi
 
 # run beforeShutdown.sh
+prepare_log_file "$cur_dir/wittyPi.log"
 "$cur_dir/beforeShutdown.sh" >> "$cur_dir/wittyPi.log" 2>&1
 
 # shutdown Raspberry Pi
