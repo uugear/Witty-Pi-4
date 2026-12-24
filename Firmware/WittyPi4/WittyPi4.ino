@@ -393,13 +393,17 @@ void initializeRegisters() {
   i2cReg[I2C_CONF_OVER_TEMP_POINT] = 0x50;
 
   // synchronize configuration with EEPROM
-  for (byte i = 0; i < I2C_REG_COUNT; i ++) {
-    byte val = EEPROM.read(i);
-    if (val == 255) {
-      EEPROM.update(i, i2cReg[i]);
+  // 255 can be a saved value (e.g. -1 degree or -0.01V), so it does not tell if a register was saved.
+  // Register 0 is never saved as 255: if it is 255, the EEPROM is erased. It is saved last, in case the
+  // power is lost during the first start.
+  boolean erased = (EEPROM.read(I2C_ID) == 255);
+  for (byte i = I2C_REG_COUNT; i > 0; i --) {
+    byte index = i - 1;
+    if (erased) {
+      EEPROM.update(index, i2cReg[index]);
     } else {
-      i2cReg[i] = val;
-    } 
+      i2cReg[index] = EEPROM.read(index);
+    }
   }
 
   // firmware ID and revision always come from this firmware, not from EEPROM
