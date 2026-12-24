@@ -785,6 +785,10 @@ void receiveEvent(int count) {
 
   if (TinyWireS.available()) {
     i2cIndex = TinyWireS.read();
+  }
+
+  // without data, the master only selects the register to read it in the next transaction
+  if (TinyWireS.available()) {
     if (i2cIndex >= I2C_LM75B_TEMPERATURE && i2cIndex <= I2C_LM75B_TOS) {  // mapped to LM75B's register
       softWireMaster.beginTransmission(ADDRESS_LM75B);
       softWireMaster.write(i2cIndex - I2C_LM75B_TEMPERATURE);
@@ -801,22 +805,20 @@ void receiveEvent(int count) {
       softWireMaster.write(TinyWireS.read());
       softWireMaster.endTransmission();
     } else if (i2cIndex >= I2C_CONF_ADDRESS && i2cIndex < I2C_REG_COUNT) {  // non-virtual, writable i2c register
-      if (TinyWireS.available()) {
-        // clear alarm triggered flag if alam is changed
-        if (i2cIndex >= I2C_CONF_SECOND_ALARM1 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM1) {
-          updateRegister(I2C_ALARM1_TRIGGERED, 0);
-        }
-        if (i2cIndex >= I2C_CONF_SECOND_ALARM2 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM2) {
-          updateRegister(I2C_ALARM2_TRIGGERED, 0);
-        }
+      // clear alarm triggered flag if alam is changed
+      if (i2cIndex >= I2C_CONF_SECOND_ALARM1 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM1) {
+        updateRegister(I2C_ALARM1_TRIGGERED, 0);
+      }
+      if (i2cIndex >= I2C_CONF_SECOND_ALARM2 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM2) {
+        updateRegister(I2C_ALARM2_TRIGGERED, 0);
+      }
 
-        // update the register value
-        updateRegister(i2cIndex, TinyWireS.read());
+      // update the register value
+      updateRegister(i2cIndex, TinyWireS.read());
 
-        // if RTC offset value is changed, immediately update to RTC
-        if (i2cIndex == I2C_CONF_RTC_OFFSET) {
-          writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &i2cReg[I2C_CONF_RTC_OFFSET], 1);
-        }
+      // if RTC offset value is changed, immediately update to RTC
+      if (i2cIndex == I2C_CONF_RTC_OFFSET) {
+        writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &i2cReg[I2C_CONF_RTC_OFFSET], 1);
       }
     }
   }
