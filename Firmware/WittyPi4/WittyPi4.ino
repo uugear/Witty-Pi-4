@@ -77,6 +77,8 @@
 #define ADDRESS_LM75B           0x48  // LM75B address in internal I2C bus
 #define ADDRESS_RTC             0x51  // PCF85063 address in internal I2C bus
 
+#define TEMPERATURE_UNKNOWN     (-128)  // LM75B can not be read (the temperatures it measures are -55~125)
+
 /*
  * I2C registers
  * 
@@ -391,13 +393,17 @@ void initializeRegisters() {
   i2cReg[I2C_CONF_OVER_TEMP_POINT] = 0x50;
 
   // synchronize configuration with EEPROM
-  for (byte i = 0; i < I2C_REG_COUNT; i ++) {
-    byte val = EEPROM.read(i);
-    if (val == 255) {
-      EEPROM.update(i, i2cReg[i]);
+  // 255 can be a saved value (e.g. -1 degree or -0.01V), so it does not tell if a register was saved.
+  // Register 0 is never saved as 255: if it is 255, the EEPROM is erased. It is saved last, in case the
+  // power is lost during the first start.
+  boolean erased = (EEPROM.read(I2C_ID) == 255);
+  for (byte i = I2C_REG_COUNT; i > 0; i --) {
+    byte index = i - 1;
+    if (erased) {
+      EEPROM.update(index, i2cReg[index]);
     } else {
-      i2cReg[i] = val;
-    } 
+      i2cReg[index] = EEPROM.read(index);
+    }
   }
 
   // firmware ID and revision always come from this firmware, not from EEPROM
@@ -736,9 +742,10 @@ void getOutputCurrent() {
 }
 
 
-// get temperature
+// get temperature, or TEMPERATURE_UNKNOWN if LM75B does not respond
 char getTemperature() {
-  return readFromDevice(ADDRESS_LM75B, I2C_LM75B_TEMPERATURE - I2C_LM75B_TEMPERATURE);
+  int data = readFromDevice(ADDRESS_LM75B, I2C_LM75B_TEMPERATURE - I2C_LM75B_TEMPERATURE);
+  return (data < 0) ? TEMPERATURE_UNKNOWN : data;
 }
 
 
@@ -782,6 +789,10 @@ void receiveEvent(int count) {
 
   if (TinyWireS.available()) {
     i2cIndex = TinyWireS.read();
+  }
+
+  // without data, the master only selects the register to read it in the next transaction
+  if (TinyWireS.available()) {
     if (i2cIndex >= I2C_LM75B_TEMPERATURE && i2cIndex <= I2C_LM75B_TOS) {  // mapped to LM75B's register
       softWireMaster.beginTransmission(ADDRESS_LM75B);
       softWireMaster.write(i2cIndex - I2C_LM75B_TEMPERATURE);
@@ -798,22 +809,20 @@ void receiveEvent(int count) {
       softWireMaster.write(TinyWireS.read());
       softWireMaster.endTransmission();
     } else if (i2cIndex >= I2C_CONF_ADDRESS && i2cIndex < I2C_REG_COUNT) {  // non-virtual, writable i2c register
-      if (TinyWireS.available()) {
-        // clear alarm triggered flag if alam is changed
-        if (i2cIndex >= I2C_CONF_SECOND_ALARM1 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM1) {
-          updateRegister(I2C_ALARM1_TRIGGERED, 0);
-        }
-        if (i2cIndex >= I2C_CONF_SECOND_ALARM2 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM2) {
-          updateRegister(I2C_ALARM2_TRIGGERED, 0);
-        }
+      // clear alarm triggered flag if alam is changed
+      if (i2cIndex >= I2C_CONF_SECOND_ALARM1 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM1) {
+        updateRegister(I2C_ALARM1_TRIGGERED, 0);
+      }
+      if (i2cIndex >= I2C_CONF_SECOND_ALARM2 && i2cIndex <= I2C_CONF_WEEKDAY_ALARM2) {
+        updateRegister(I2C_ALARM2_TRIGGERED, 0);
+      }
 
-        // update the register value
-        updateRegister(i2cIndex, TinyWireS.read());
+      // update the register value
+      updateRegister(i2cIndex, TinyWireS.read());
 
-        // if RTC offset value is changed, immediately update to RTC
-        if (i2cIndex == I2C_CONF_RTC_OFFSET) {
-          writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &i2cReg[I2C_CONF_RTC_OFFSET], 1);
-        }
+      // if RTC offset value is changed, immediately update to RTC
+      if (i2cIndex == I2C_CONF_RTC_OFFSET) {
+        writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &i2cReg[I2C_CONF_RTC_OFFSET], 1);
       }
     }
   }
@@ -1011,7 +1020,8 @@ ISR (PCINT1_vect) {
   }
   
   if (systemUp != lastSystemUp) {
-    if (!ledIsOn && powerIsOn && !turningOff && !systemIsUp && systemUp == 1)  {  // system is up, PCINT8
+    // after a reboot, SYS_UP can arrive before the power cut delay ends
+    if (!ledIsOn && powerIsOn && !systemIsUp && systemUp == 1 && (!turningOff || cancelPowerCutIfRebooting()))  {  // system is up, PCINT8
       // clear the low-voltage shutdown flag when sys_up signal arrives
       updateRegister(I2C_LV_SHUTDOWN, 0);
     
@@ -1036,17 +1046,10 @@ ISR (TIM1_OVF_vect) {
     // cut the power after delay
     TCNT1 = getPowerCutPreloadTimer(true);
     forcePowerCutIfNeeded();
-    if (turningOff) {
-      if (turnOffFromTXD && (PINA & _BV(BIT_TX_UP))) {  // if it is rebooting
-        turningOff = false;
-        turnOffFromTXD = false;
-        updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
-        ledOn();
-      } else {  // cut the power and enter sleep
-        i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_SHUTDOWN;
-        cutPower();
-        sleep();
-      }
+    if (turningOff && !cancelPowerCutIfRebooting()) {  // cut the power and enter sleep
+      i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_SHUTDOWN;
+      cutPower();
+      sleep();
     }
   } else {
     TCNT1 = getPowerCutPreloadTimer(false);
@@ -1054,6 +1057,19 @@ ISR (TIM1_OVF_vect) {
   }
 
   currentSite = prevSite;
+}
+
+
+// if TXD went low but is high again, Raspberry Pi is rebooting: do not cut the power and return true
+// the white LED must stay off here, it uses the same pin as SYS_UP
+boolean cancelPowerCutIfRebooting() {
+  if (!turnOffFromTXD || !(PINA & _BV(BIT_TX_UP))) {
+    return false;
+  }
+  turningOff = false;
+  turnOffFromTXD = false;
+  updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
+  return true;
 }
 
 
@@ -1221,6 +1237,9 @@ void handleTemperatureActtonsIfNeeded() {
     skipTempShutdownCount ++;
   }
   char t = getTemperature();
+  if (t == TEMPERATURE_UNKNOWN) {
+    return;
+  }
   char ot = i2cReg[I2C_CONF_OVER_TEMP_POINT];
   char ht = i2cReg[I2C_CONF_BELOW_TEMP_POINT];
   if (t > ot) {
@@ -1289,13 +1308,15 @@ void turnOnIfPowerOff() {
 }
 
 
-// software I2C master read data from device on internal I2C bus
-byte readFromDevice(byte address, byte index) {
+// software I2C master read data from device on internal I2C bus, returns -1 if the device does not respond
+int readFromDevice(byte address, byte index) {
   softWireMaster.beginTransmission(address);
   softWireMaster.write(index);
   softWireMaster.requestFrom((int)address, 1);
-  byte data = softWireMaster.read();
-  softWireMaster.endTransmission();
+  int data = softWireMaster.read();
+  if (softWireMaster.endTransmission() != 0) {
+    data = -1;
+  }
   return data;
 }
 
@@ -1342,6 +1363,9 @@ void adjustRTCIfNeeded() {
   
     if (i2cReg[I2C_CONF_RTC_ENABLE_TC] == 1) {
       char t = getTemperature();
+      if (t == TEMPERATURE_UNKNOWN) {  // keep the present offset
+        return;
+      }
       char adj = 0;
       // same results as the previous floating-point formulas (rounded toward zero):
       //   t < 26:       (t - 26) * 0.126728111 = -(26 - t) * 55 / 434

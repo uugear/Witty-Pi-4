@@ -228,12 +228,15 @@ get_sys_timestamp()
   echo $(date +%s)
 }
 
-# prints 1 if RTC has bad time (year 0), otherwise 0; prints nothing and returns 1 if RTC can not be read
+# prints 1 if RTC has bad time (year 0, or its oscillator has stopped), otherwise 0;
+# prints nothing and returns 1 if RTC can not be read
 rtc_has_bad_time()
 {
-  local year
+  local sec year
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_SECONDS) || return 1
   year=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_YEARS) || return 1
-  if [[ $year -eq 0 ]]; then
+  # RTC sets bit 7 of the seconds register when its oscillator stops, writing the time clears it
+  if [[ $year -eq 0 ]] || (( sec & 0x80 )); then
     echo 1
   else
     echo 0
@@ -833,26 +836,30 @@ below_temperature_action()
   fi
 }
 
+# the two functions below keep the action off until its temperature point is written, because the firmware
+# checks the temperature every second; they return 1 if a register can not be written
 set_over_temperature_action()
 {
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_ACTION $1
   local t=$2
   if [ $(($2<0)) == '1' ]; then
     t=$(($2+256))
   fi
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_TOS $t
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_POINT $t
+  clear_over_temperature_action &&
+    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_TOS $t &&
+    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_POINT $t &&
+    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_OVER_TEMP_ACTION $1
 }
 
 set_below_temperature_action()
 {
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_ACTION $1
   local t=$2
   if [ $(($2<0)) == '1' ]; then
     t=$(($2+256))
   fi
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_THYST $t
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_POINT $t
+  clear_below_temperature_action &&
+    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_LM75B_THYST $t &&
+    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_POINT $t &&
+    i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_BELOW_TEMP_ACTION $1
 }
 
 clear_over_temperature_action()
