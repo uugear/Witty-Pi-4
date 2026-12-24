@@ -4,7 +4,18 @@
 # This script provides some useful utility functions
 #
 
-export LC_ALL=en_GB.UTF-8
+# use a UTF-8 locale with "." as the decimal point (for printf, and the symbols in the menus): en_GB.UTF-8, which
+# install.sh installs, or C.UTF-8 if en_GB.UTF-8 is not available (e.g. on a system set up differently); naming a
+# missing locale in LC_ALL would leave the user's locale in effect, where printf may expect "," (e.g. nl_NL)
+_locales=$(locale -a 2>/dev/null)
+if grep -qix 'en_gb\.utf-\?8' <<< "$_locales"; then
+  export LC_ALL=en_GB.UTF-8
+elif grep -qix 'c\.utf-\?8' <<< "$_locales"; then
+  export LC_ALL=C.UTF-8
+else
+  export LC_ALL=C
+fi
+unset _locales
 
 if [ -z ${I2C_MC_ADDRESS+x} ]; then
   readonly I2C_MC_ADDRESS=0x08
