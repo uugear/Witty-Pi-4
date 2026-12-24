@@ -273,25 +273,27 @@ hex2dec()
   printf "%d" $1
 }
 
+# prints the startup time (Alarm1) as "dd HH:MM:SS", "00 00:00:00" if it is not set;
+# prints nothing and returns 1 if it can not be read
 get_startup_time()
 {
-  sec=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1))
-  min=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1))
-  hour=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1))
-  date=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1))
-  printf '%02d %02d:%02d:%02d\n' $date $hour $min $sec
+  local sec min hour date
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1) || return 1
+  min=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1) || return 1
+  hour=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1) || return 1
+  date=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1) || return 1
+  printf '%02d %02d:%02d:%02d\n' $(bcd2dec $date) $(bcd2dec $hour) $(bcd2dec $min) $(bcd2dec $sec)
 }
 
+# arguments: date, hour, minute, second; returns 1 if a register can not be written
 set_startup_time()
 {
-  sec=$(dec2bcd $4)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1 $sec
-  min=$(dec2bcd $3)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1 $min
-  hour=$(dec2bcd $2)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1 $hour
-  date=$(dec2bcd $1)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1 $date
+  local failed=0
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM1 $(dec2bcd $4) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM1 $(dec2bcd $3) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM1 $(dec2bcd $2) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1 $(dec2bcd $1) || failed=1
+  return $failed
 }
 
 clear_startup_time()
@@ -302,25 +304,27 @@ clear_startup_time()
   i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM1 0x00
 }
 
+# prints the shutdown time (Alarm2) as "dd HH:MM:SS", "00 00:00:00" if it is not set;
+# prints nothing and returns 1 if it can not be read
 get_shutdown_time()
 {
-  sec=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2))
-  min=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2))
-  hour=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2))
-  date=$(bcd2dec $(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2))
-  printf '%02d %02d:%02d:%02d\n' $date $hour $min $sec
+  local sec min hour date
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2) || return 1
+  min=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2) || return 1
+  hour=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2) || return 1
+  date=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2) || return 1
+  printf '%02d %02d:%02d:%02d\n' $(bcd2dec $date) $(bcd2dec $hour) $(bcd2dec $min) $(bcd2dec $sec)
 }
 
+# arguments: date, hour, minute, second; returns 1 if a register can not be written
 set_shutdown_time()
 {
-  sec=$(dec2bcd $4)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2 $sec
-  min=$(dec2bcd $3)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2 $min
-  hour=$(dec2bcd $2)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2 $hour
-  date=$(dec2bcd $1)
-  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2 $date
+  local failed=0
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_SECOND_ALARM2 $(dec2bcd $4) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_MINUTE_ALARM2 $(dec2bcd $3) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_HOUR_ALARM2 $(dec2bcd $2) || failed=1
+  i2c_write ${I2C_BUS} $I2C_MC_ADDRESS $I2C_CONF_DAY_ALARM2 $(dec2bcd $1) || failed=1
+  return $failed
 }
 
 clear_shutdown_time()
@@ -575,8 +579,8 @@ do_shutdown()
 
 schedule_script_interrupted()
 {
-  local startup_time=$(get_startup_time)
-  local shutdown_time=$(get_shutdown_time)
+  local startup_time shutdown_time
+  startup_time=$(get_startup_time) && shutdown_time=$(get_shutdown_time) || return 1
   if [ "$startup_time" != '00 00:00:00' ] && [ "$shutdown_time" != '00 00:00:00' ] ; then
     local st_timestamp=$(date --date="$(date +%Y-%m-)$startup_time" +%s)
     local sd_timestamp=$(date --date="$(date +%Y-%m-)$shutdown_time" +%s)

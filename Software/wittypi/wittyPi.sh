@@ -106,8 +106,10 @@ synchronize_with_network_time()
 
 schedule_startup()
 {
-  local startup_time=$(get_startup_time)
-  if [ "$startup_time" == "0 0:0:0" ]; then
+  local startup_time
+  if ! startup_time=$(get_startup_time); then
+    echo '  Can not read the auto startup time.'
+  elif [ "$startup_time" == '00 00:00:00' ]; then
     echo '  Auto startup time is not set yet.'
   else
     echo "  Auto startup time is currently set to \"$startup_time\""
@@ -126,11 +128,12 @@ schedule_startup()
     else
       local res=$(check_sys_and_rtc_time)
       if [ -z "$res" ]; then
-        log "  Seting startup time to \"$when\""
-        IFS=' ' read -r date timestr <<< "$when"
-        IFS=':' read -r hour minute second <<< "$timestr"
-        set_startup_time $date $hour $minute $second
-        log '  Done :-)'
+        log "  Setting startup time to \"$when\""
+        if set_startup_time $date $hour $minute $second; then
+          log '  Done :-)'
+        else
+          log '  Failed to set the startup time.'
+        fi
       else
         log "$res"
       fi
@@ -142,9 +145,11 @@ schedule_startup()
 
 schedule_shutdown()
 {
-  local shutdown_time=$(get_shutdown_time)
-  if [ "$shutdown_time" == "0 0:0:0" ]; then
-    echo  '  Auto shutdown time is not set yet.'
+  local shutdown_time
+  if ! shutdown_time=$(get_shutdown_time); then
+    echo '  Can not read the auto shutdown time.'
+  elif [ "$shutdown_time" == '00 00:00:00' ]; then
+    echo '  Auto shutdown time is not set yet.'
   else
     echo -e "  Auto shutdown time is currently set to \"$shutdown_time\""
   fi
@@ -162,11 +167,12 @@ schedule_shutdown()
     else
       local res=$(check_sys_and_rtc_time)
       if [ -z "$res" ]; then
-        log "  Seting shutdown time to \"$when\""
-        IFS=' ' read -r date timestr <<< "$when"
-        IFS=':' read -r hour minute second <<< "$timestr"
-        set_shutdown_time $date $hour $minute $second
-        log '  Done :-)'
+        log "  Setting shutdown time to \"$when\""
+        if set_shutdown_time $date $hour $minute $second; then
+          log '  Done :-)'
+        else
+          log '  Failed to set the shutdown time.'
+        fi
       else
         log "$res"
       fi
@@ -331,6 +337,14 @@ set_power_cut_delay()
   read -p "Input new delay (0.0~$maxVal: value in seconds): " delay
   if is_number "$delay" && in_range "$delay" 0 $maxVal; then
     local d=$(scaled "$delay" 10)
+    if [ $d -lt 50 ]; then
+      echo '  With a delay shorter than 5 seconds, the power may be cut before Raspberry Pi has completely shut down.'
+      read -p "  Do you really want to set it to $(tenths $d) seconds? (y/N) " confirm
+      if [[ ! "$confirm" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then
+        echo '  Power cut delay is not changed.' && sleep 2
+        return
+      fi
+    fi
     write_setting $I2C_CONF_POWER_CUT_DELAY $d "Power cut delay set to $(tenths $d) seconds!"
   else
     echo "Please input from 0.0 to $maxVal ..." && sleep 2
@@ -593,15 +607,17 @@ while true; do
   echo '  2. Write RTC time to system'
   echo '  3. Synchronize with network time'
   echo -n '  4. Schedule next shutdown'
-  shutdown_time=$(get_shutdown_time)
-  if [ "$shutdown_time" == "00 00:00:00" ]; then
+  if ! shutdown_time=$(get_shutdown_time); then
+    echo '  [N/A]'
+  elif [ "$shutdown_time" == '00 00:00:00' ]; then
     echo ''
   else
-    echo " [$shutdown_time]";
+    echo "  [$shutdown_time]";
   fi
   echo -n '  5. Schedule next startup'
-  startup_time=$(get_startup_time)
-  if [ "$startup_time" == "00 00:00:00" ]; then
+  if ! startup_time=$(get_startup_time); then
+    echo '  [N/A]'
+  elif [ "$startup_time" == '00 00:00:00' ]; then
     echo ''
   else
     echo "  [$startup_time]";
