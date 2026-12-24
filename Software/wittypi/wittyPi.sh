@@ -285,9 +285,12 @@ configure_over_temperature_action()
     read -p 'Input over temperature point (-30~80, value in Celsius degree): ' ot
     if is_integer "$ot" && in_range "$ot" -30 80; then
       ot=$(scaled "$ot" 1)
-      set_over_temperature_action $oa $ot
-      local action=$(over_temperature_action $oa $ot)
-      log "  Over temperature action is set: $action"
+      if set_over_temperature_action $oa $ot; then
+        local action=$(over_temperature_action $oa $ot)
+        log "  Over temperature action is set: $action"
+      else
+        echo '  Failed to change the setting.'
+      fi
       sleep 2
     else
       echo 'Please input integer between -30 and 80...'
@@ -307,9 +310,12 @@ configure_below_temperature_action()
     read -p 'Input below temperature point (-30~80, value in Celsius degree): ' bt
     if is_integer "$bt" && in_range "$bt" -30 80; then
       bt=$(scaled "$bt" 1)
-      set_below_temperature_action $ba $bt
-      local action=$(below_temperature_action $ba $bt)
-      log "  Below temperature action is set: $action"
+      if set_below_temperature_action $ba $bt; then
+        local action=$(below_temperature_action $ba $bt)
+        log "  Below temperature action is set: $action"
+      else
+        echo '  Failed to change the setting.'
+      fi
       sleep 2
     else
       echo 'Please input integer between -30 and 80...'
