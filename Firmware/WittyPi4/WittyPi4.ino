@@ -9,7 +9,7 @@
 // #define WP4_PRODUCT 2   // Witty Pi 4 Mini
 // #define WP4_PRODUCT 3   // Witty Pi 4 L3V7
 #include "product.h"
-#define FIRMWARE_REVISION  7
+#define FIRMWARE_REVISION  8
 
 #define SDA_PIN 2
 #define SDA_PORT PORTB
@@ -17,25 +17,62 @@
 #define SCL_PORT PORTA
 #include "SoftWireMaster.h"
 
+#include "watchdog.h"
+
 #include <WireS.h>
 #include <core_timers.h>
 #include <avr/sleep.h>
+#include <util/atomic.h>
 #include <EEPROM.h>
 
-#define PIN_SYS_UP                0   // pin to listen to SYS_UP
-#define PIN_LED                   0   // pin to drive white LED
-#define PIN_BUTTON                1   // pin to button
-#define PIN_CTRL                  3   // pin to control output
-#define PIN_TX_UP                 5   // pin to listen to Raspberry Pi's TXD
+/*
+ * Pin assignment (Arduino pin numbers follow ATTinyCore's "old" pin mapping)
+ *
+ *   Arduino pin  Port pin  Function
+ *   0            PB0       listen to SYS_UP / drive white LED
+ *   1            PB1       button
+ *   2            PB2       SDA for internal I2C (ATtiny841 as master, see SDA_PIN)
+ *   3            PA7       CTRL, controls the 5V output
+ *   4            PA6       SDA for I2C (ATtiny841 as slave)
+ *   5            PA5       listen to Raspberry Pi's TXD
+ *   6            PA4       SCL for I2C (ATtiny841 as slave)
+ *   7 (A3)       PA3       ADC3, VK
+ *   8 (A2)       PA2       ADC2, VOUT
+ *   9 (A1)       PA1       ADC1, VIN
+ *   10           PA0       SCL for internal I2C (ATtiny841 as master, see SCL_PIN)
+ *
+ * Digital pins are accessed directly with the PINx/DDRx/PORTx/PUEx registers,
+ * instead of pinMode()/digitalWrite()/digitalRead(), to save flash memory.
+ * On ATtiny841 the pull-up resistors are enabled with PUEA/PUEB, not with PORTx.
+ */
+#define BIT_SYS_UP                0   // PB0: listen to SYS_UP
+#define BIT_LED                   0   // PB0: drive white LED
+#define BIT_BUTTON                1   // PB1: button
+#define BIT_CTRL                  7   // PA7: control output
+#define BIT_TX_UP                 5   // PA5: listen to Raspberry Pi's TXD
+#define BIT_SDA                   6   // PA6: SDA for I2C (ATtiny841 as slave)
+#define BIT_SCL                   4   // PA4: SCL for I2C (ATtiny841 as slave)
+
 #define PIN_VIN                   A1  // pin to ADC1
 #define PIN_VOUT                  A2  // pin to ADC2
 #define PIN_VK                    A3  // pin to ADC3
 
-#define PIN_SDA                   4   // pin to SDA for I2C (ATtiny841 as slave)
-#define PIN_SCL                   6   // pin to SCL for I2C (ATtiny841 as slave)
-
-#define PIN_I_SDA                 2   // pin to SDA for internal I2C (ATtiny841 as master)
-#define PIN_I_SCL                 10  // pin to SCL for internal I2C (ATtiny841 as master)
+/*
+ * Voltages and current are calculated with integers only, so the floating-point library is not needed.
+ *
+ * The ADC uses the internal 1.1V reference. VIN and VOUT are measured through 1/57 voltage dividers,
+ * VK is measured directly:
+ *   1 LSB at VIN or VOUT = 57 * 1.1V / 1023 = 190/31 x 10mV
+ *   1 LSB at VK          = 1.1V / 1023
+ * Values are calculated in 10mV (or 10mA) and rounded down. The calibration registers (I2C_CONF_ADJ_xxx)
+ * are signed values in the same unit.
+ *
+ * Input voltages are compared as "voltage codes":
+ *   code = 2 * floor(V / 10mV), plus 1 if V is not a multiple of 10mV
+ * Comparing a code with VCODE(n) gives exactly the same result as comparing V with n x 10mV,
+ * for any of <, <=, > and >=.
+ */
+#define VCODE(cv) (2 * (int)(cv))
 
 #define ADDRESS_LM75B           0x48  // LM75B address in internal I2C bus
 #define ADDRESS_RTC             0x51  // PCF85063 address in internal I2C bus
@@ -65,9 +102,9 @@
 #define I2C_ALARM2_TRIGGERED        10  // 1 if alarm2 (shutdown) has been triggered
 #define I2C_ACTION_REASON           11  // the latest action reason: 1-alarm1; 2-alarm2; 3-click; 4-low voltage; 5-voltage restored; 6-over temperature; 7-below temperature; 8-alarm1 delayed; 9-USB 5V connected (L3V7 only); 10-power connected; 11-reboot; 12-guaranteed wake
 #define I2C_FW_REVISION             12  // the firmware revision
-#define I2C_RFU_1                   13  // reserve for future usage
-#define I2C_RFU_2                   14  // reserve for future usage
-#define I2C_RFU_3                   15  // reserve for future usage
+#define I2C_RESET_FLAGS             13  // MCUSR at the latest MCU start-up: bit0-power-on; bit1-external reset; bit2-brown-out; bit3-watchdog; bit7~4-SITE_xxx code when bit3 is set
+#define I2C_POWER_CUT_REASON        14  // reason for the latest power cut: 1-MCU start-up; 2-shutdown completed; 3-forced by long press
+#define I2C_START_COUNT             15  // number of MCU start-ups (any reset), saved to EEPROM, wraps around after 254
 
 /*
  * readable/writable registers
@@ -102,8 +139,13 @@
 #define I2C_CONF_FLAG_ALARM1        39  // a flag that indicates alarm1 is triggered and not processed
 #define I2C_CONF_FLAG_ALARM2        40  // a flag that indicates alarm2 is triggered and not processed
 
-#define I2C_CONF_IGNORE_POWER_MODE  41  // set 1 to ignore I2C_POWER_MODE for low voltage shutdown and recovery
+#define I2C_CONF_IGNORE_POWER_MODE  41  // set 1 to ignore I2C_POWER_MODE for low voltage shutdown and recovery (not on Witty Pi 4)
 #define I2C_CONF_IGNORE_LV_SHUTDOWN 42  // set 1 to ignore I2C_LV_SHUTDOWN for low voltage shutdown and recovery
+
+// Witty Pi 4 always ignores I2C_CONF_IGNORE_POWER_MODE: its USB-C 5V is tied to the output of the DC/DC converter and
+// back-feeds VIN to about 4.6V, so in power mode 0 the measured input voltage does not belong to a supply on VIN.
+// Witty Pi 4 Mini only monitors VIN and L3V7 has separate USB and battery inputs, so they honor the register.
+#define POWER_MODE_IGNORED  (WP4_PRODUCT != PRODUCT_WITTY_PI_4 && i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
 
 #define I2C_CONF_BELOW_TEMP_ACTION  43  // action for below temperature: 0-do nothing; 1-shutdown; 2-startup
 #define I2C_CONF_BELOW_TEMP_POINT   44  // set point for below temperature
@@ -162,6 +204,45 @@
 #define REASON_REBOOT             11
 #define REASON_GUARANTEED_WAKE    12
 
+/**
+ * Reason for latest power cut (used by I2C_POWER_CUT_REASON register, not saved to EEPROM)
+ */
+#define CUT_REASON_STARTUP        1   // power is cut when MCU starts (after any reset)
+#define CUT_REASON_SHUTDOWN       2   // power is cut after the shutdown process completed
+#define CUT_REASON_FORCED         3   // power is cut because button is pressed and held
+
+/**
+ * Code section that is running (bit7~4 of I2C_RESET_FLAGS after a watchdog reset)
+ * Each interrupt routine sets its code when it starts and restores the previous code when it returns.
+ */
+#define SITE_NONE                 0   // main program, no interrupt routine is running
+#define SITE_WDT_LED              1   // watchdog interrupt: white LED
+#define SITE_WDT_POWER_MODE       2   // watchdog interrupt: power mode (Witty Pi 4 L3V7)
+#define SITE_WDT_LOW_VOLTAGE      3   // watchdog interrupt: low voltage detection
+#define SITE_WDT_TEMPERATURE      4   // watchdog interrupt: temperature actions (reads LM75B)
+#define SITE_WDT_ALARM            5   // watchdog interrupt: RTC alarms (reads RTC)
+#define SITE_WDT_ADJUST_RTC       6   // watchdog interrupt: RTC offset adjustment (writes RTC)
+#define SITE_WDT_DELAYED_ALARM1   7   // watchdog interrupt: delayed startup alarm
+#define SITE_I2C_REQUEST          8   // I2C slave: master reads from this device
+#define SITE_I2C_RECEIVE          9   // I2C slave: master writes to this device
+#define SITE_TXD                  10  // pin change interrupt for TXD
+#define SITE_BUTTON_SYS_UP        11  // pin change interrupt for button and SYS_UP
+#define SITE_TIMER1               12  // Timer1 interrupt (power cut delay), including sleep() after power cut
+
+/**
+ * Watchdog: interrupt and system reset mode, 1 second (WDP = 0110)
+ * The interrupt is the time base of this firmware. The hardware clears WDIE at each time-out, and the
+ * interrupt routine sets it again when it completes; if it does not, the next time-out resets the MCU.
+ */
+#define WATCHDOG_CONFIG           (_BV(WDIE) | _BV(WDE) | _BV(WDP2) | _BV(WDP1))
+
+/**
+ * Delay (in seconds) before the low-voltage flag set while the power is off is saved to EEPROM.
+ * When the power source is removed, the input voltage passes the threshold while it falls, and the MCU
+ * resets before the delay ends, so the flag is not saved and is not reported after the next power-on.
+ */
+#define LV_FLAG_SAVE_DELAY        60
+
 
 volatile byte i2cReg[I2C_REG_COUNT];
 
@@ -178,6 +259,11 @@ volatile boolean systemIsUp = false;
 volatile boolean turningOff = false;
 
 volatile boolean wakeupByWatchdog = false;
+
+volatile boolean watchdogTicked = false;  // set by every watchdog interrupt, cleared by the sleep loop
+
+volatile boolean i2cActive = false;       // an I2C transaction with this device is in progress
+volatile byte i2cActiveTicks = 0;         // watchdog interrupts since the transaction started
 
 volatile boolean ledIsOn = false;
 
@@ -209,6 +295,8 @@ volatile byte lowVoltageCacheInteger = 0;
 
 volatile byte lowVoltageCacheDecimal = 0;
 
+volatile byte lvFlagSaveCountdown = 0;
+
 SoftWireMaster softWireMaster;  // software I2C master
 
 
@@ -217,15 +305,12 @@ void setup() {
   softWireMaster.begin();
 
   // initialize pin states and make sure power is cut
-  pinMode(PIN_SYS_UP, INPUT);
-  pinMode(PIN_BUTTON, INPUT_PULLUP);
-  pinMode(PIN_CTRL, OUTPUT);
-  pinMode(PIN_TX_UP, INPUT);
-  pinMode(PIN_VIN, INPUT);
-  pinMode(PIN_VOUT, INPUT);
-  pinMode(PIN_VK, INPUT);
-  pinMode(PIN_SDA, INPUT_PULLUP);
-  pinMode(PIN_SCL, INPUT_PULLUP);
+  // (SYS_UP, TX_UP, VIN, VOUT and VK stay as after reset: input without pull-up)
+  PORTB |= _BV(BIT_BUTTON);                 // button: input with pull-up
+  PUEB |= _BV(BIT_BUTTON);
+  DDRA |= _BV(BIT_CTRL);                    // CTRL: output
+  PORTA |= _BV(BIT_SDA) | _BV(BIT_SCL);     // SDA and SCL: input with pull-up
+  PUEA |= _BV(BIT_SDA) | _BV(BIT_SCL);
   cutPower();
 
   // use internal 1.1V reference
@@ -233,12 +318,21 @@ void setup() {
 
   // initlize registers
   initializeRegisters();
+  resetFlags &= 0x0F;
+  if (resetFlags & _BV(WDRF)) {
+    resetFlags |= (currentSite << 4);   // the code section that was running when the watchdog reset the MCU
+  }
+  i2cReg[I2C_RESET_FLAGS] = resetFlags;
+  currentSite = SITE_NONE;
+  i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_STARTUP;
+  updateRegister(I2C_START_COUNT, (i2cReg[I2C_START_COUNT] >= 254) ? 0 : i2cReg[I2C_START_COUNT] + 1);
 
   // i2c initialization
   TinyWireS.begin((i2cReg[I2C_CONF_ADDRESS] <= 0x07 || i2cReg[I2C_CONF_ADDRESS] >= 0x78) ? 0x08 : i2cReg[I2C_CONF_ADDRESS]);
   TinyWireS.onAddrReceive(addressEvent);
   TinyWireS.onReceive(receiveEvent);
   TinyWireS.onRequest(requestEvent);
+  TinyWireS.onStop(stopEvent);
 
   // disable global interrupts
   cli();
@@ -252,7 +346,7 @@ void setup() {
   timer1_enable();
 
   // enable watchdog
-  watchdog_enable(0);
+  watchdog_enable();
   
   // enable all interrupts
   sei();
@@ -276,9 +370,6 @@ void loop() {
 
 // initialize the registers and synchronize with EEPROM
 void initializeRegisters() {
-  i2cReg[I2C_ID] = FIRMWARE_ID;
-  i2cReg[I2C_FW_REVISION] = FIRMWARE_REVISION;
-  
   i2cReg[I2C_CONF_ADDRESS] = 0x08;
 
   i2cReg[I2C_CONF_PULSE_INTERVAL] = 4;
@@ -309,6 +400,10 @@ void initializeRegisters() {
     } 
   }
 
+  // firmware ID and revision always come from this firmware, not from EEPROM
+  i2cReg[I2C_ID] = FIRMWARE_ID;
+  i2cReg[I2C_FW_REVISION] = FIRMWARE_REVISION;
+
   // copy some EEPROM backed data to PCF85063 and LM75B
   writeToDevice(ADDRESS_LM75B, I2C_LM75B_TOS - I2C_LM75B_TEMPERATURE, &i2cReg[I2C_CONF_OVER_TEMP_POINT], 1);
   writeToDevice(ADDRESS_LM75B, I2C_LM75B_THYST - I2C_LM75B_TEMPERATURE, &i2cReg[I2C_CONF_BELOW_TEMP_POINT], 1);
@@ -316,11 +411,11 @@ void initializeRegisters() {
 }
 
 
-// enable watchdog timer with specified wdp (or get it from I2C_CONF_PULSE_INTERVAL)
-void watchdog_enable(byte wdp) {
+// enable watchdog timer: interrupt every second, and reset if the interrupt routine does not complete
+void watchdog_enable() {
   cli();
-  WDTCSR |= _BV(WDIE);
-  WDTCSR |= 6;  // trigger every second
+  __asm__ __volatile__ ("wdr");
+  WDTCSR = WATCHDOG_CONFIG;
   sei();
 }
 
@@ -365,23 +460,30 @@ void sleep() {
   sei();
 
   wakeupByWatchdog = true;
+  watchdogTicked = false;
   do {
+    // in power-down only the I2C address match wakes the MCU up: the rest of a transaction (data, stop) would
+    // wait for the next wake-up with SCL held low, and the master times out. Use idle mode until it ends.
+    cli();
+    set_sleep_mode(i2cActive ? SLEEP_MODE_IDLE : SLEEP_MODE_PWR_DOWN);
+    sei();
     sleep_cpu();                          // sleep
-    if (wakeupByWatchdog) {               // wake up by watch dog
+    // an I2C transaction also wakes the MCU up: do the work below only once per watchdog interrupt (1 second)
+    if (wakeupByWatchdog && watchdogTicked) {
+      watchdogTicked = false;
 
       boolean guaranteedWake = false;
       unsigned long guaranteedWakeThreshold = (i2cReg[I2C_CONF_GUARANTEED_WAKE] & 0x7F);
       if (guaranteedWakeThreshold > 0) {
         guaranteedWakeCounter ++;
         if (guaranteedWakeCounter >= guaranteedWakeThreshold * ((i2cReg[I2C_CONF_GUARANTEED_WAKE] & 0x80) > 0 ? 86400 : 3600)) {
-          float vin = updatePowerMode();
+          int vin = updatePowerMode();
 #if IS_L3V7
           if (i2cReg[I2C_POWER_MODE] == 0) {
             guaranteedWake = true;  // USB 5V is connected, wake up the device
           } else {
-            float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
-            if (vin > vlow) {
-              guaranteedWake = true; // battery voltage is higher than low-voltage threshold
+            if (vin >= VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {
+              guaranteedWake = true; // battery voltage is not below the low-voltage threshold
             } else {
               guaranteedWakeCounter = 0; // battery voltage is too low, will try again later
             }
@@ -390,7 +492,7 @@ void sleep() {
           if (i2cReg[I2C_POWER_MODE] == 0) {
             guaranteedWake = true;
           } else {
-            float vrec = (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255) ? 0.0f : ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
+            int vrec = (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255) ? 0 : VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10);
             if (vin >= vrec) {
               guaranteedWake = true;
             } else {
@@ -420,7 +522,7 @@ void sleep() {
         // dummy load
         if (i2cReg[I2C_CONF_DUMMY_LOAD] > 0) {
           byte ms = i2cReg[I2C_CONF_DUMMY_LOAD];
-          digitalWrite(PIN_CTRL, 1);
+          PORTA |= _BV(BIT_CTRL);
           delay(ms);
           cutPower();
         }
@@ -436,15 +538,14 @@ void sleep() {
         }
 #else
         // update power mode and get input voltage
-        float vin = updatePowerMode();
+        int vin = updatePowerMode();
   
         // check input voltage if shutdown because of low voltage, and recovery voltage has been set
         // will skip checking I2C_LV_SHUTDOWN if I2C_CONF_LOW_VOLTAGE is set to 0xFF
-        if ((i2cReg[I2C_POWER_MODE] == 1 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1) 
+        if ((i2cReg[I2C_POWER_MODE] == 1 || POWER_MODE_IGNORED)
             && (i2cReg[I2C_LV_SHUTDOWN] == 1 || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1) 
             && i2cReg[I2C_CONF_RECOVERY_VOLTAGE] != 255) {
-          float vrec = ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
-          if (vin >= vrec) {
+          if (vin >= VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10)) {
             wakeupByWatchdog = false;       // recovery from low voltage shutdown
             updateRegister(I2C_ACTION_REASON, REASON_VOLTAGE_RESTORE);
           }
@@ -475,10 +576,8 @@ void sleep() {
 // cut 5V output on GPIO header 
 void cutPower() {
   powerIsOn = false;
-  digitalWrite(PIN_CTRL, 0);
-#if !IS_L3V7
-  turnOffFromTXD = false;   // TODO: L3V7 firmware never clears this flag (known bug, kept as is)
-#endif
+  PORTA &= ~_BV(BIT_CTRL);
+  turnOffFromTXD = false;
 }
 
 
@@ -488,7 +587,7 @@ void powerOn() {
   skipTempShutdownCount = 0;
   guaranteedWakeCounter = 0;
   skipLowVoltageDetectCount = 0;
-  digitalWrite(PIN_CTRL, 1);
+  PORTA |= _BV(BIT_CTRL);
   updatePowerMode();
 }
 
@@ -496,52 +595,62 @@ void powerOn() {
 // turn on white LED
 void ledOn() {
   ledIsOn = true;
-  pinMode(PIN_LED, OUTPUT);
-  digitalWrite(PIN_LED, 1);
+  DDRB |= _BV(BIT_LED);                     // output
+  PORTB |= _BV(BIT_LED);                    // high
   ledUpTime = 0;
 }
 
 
 // turn off white LED
 void ledOff() {
-  digitalWrite(PIN_LED, 0);
-  pinMode(PIN_LED, INPUT);
+  PORTB &= ~_BV(BIT_LED);                   // low
+  DDRB &= ~_BV(BIT_LED);                    // input, without pull-up
   ledIsOn = false;
 }
 
 
-// get voltage at specific pin
-float getAdcVoltageAtPin(byte pin) {
-  return 0.061290322580645 * analogRead(pin);    // 57*1.1/1023~=0.06129
+// get input voltage (as a voltage code), without calibration
+int getRawInputVoltage() {
+  unsigned int adc;
+  // when called outside interrupts (sleep loop, setup), an interrupt routine that reads the ADC must not
+  // run during this conversion: it would change the channel and leave its own result in the ADC register
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    adc = analogRead(PIN_VIN);
+  }
+  unsigned int x = adc * 4;   // adc * 190/31 = adc * 6 + adc * 4/31
+  return VCODE(adc * 6 + x / 31) + (x % 31 != 0);
 }
 
 
-// get voltage at cathode
-float getCathVoltage() {
-  return 0.001075268817204 * analogRead(PIN_VK);   // 1.1/1023~=0.001075  
+// get actual adjust value (in 10mV or 10mA) for given register
+char getAdjustValue(byte regId) {
+  return (char)i2cReg[regId];
 }
 
 
-// get actual adjust value for given register
-float getAdjustValue(byte regId) {
-  return (float)((char)i2cReg[regId]) / 100.0f;
+// write a value (in 10mV or 10mA) to the integer part and decimal part registers, negative value is written as 0
+void updateValueRegisters(byte index, int value) {
+  unsigned int v = (value < 0) ? 0 : value;
+  updateRegister(index, v / 100);
+  updateRegister(index + 1, v % 100);
 }
 
 
-// update power mode according to input voltage, and return the input voltage
-float updatePowerMode() {
-#if IS_L3V7
-  float vin = turnOnAdcAndGetInputVoltage();
-  updateRegister(I2C_POWER_MODE, vin < 4.35f ? 2 : 0);
-  return vin;
-#else
+// update power mode according to input voltage, and return the calibrated input voltage (as a voltage code)
+// The power mode reflects how the board is powered, so it is decided with the raw input voltage and the VIN calibration
+// does not move it; the returned value is calibrated, like every input voltage compared with the low voltage and
+// recovery thresholds.
+int updatePowerMode() {
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
-  float vin = getAdcVoltageAtPin(PIN_VIN);
-  ADCSRA = bk;  
-  updateRegister(I2C_POWER_MODE, (vin > 5.25f) ? 1 : 0);
-  return vin;
+  int vin = getRawInputVoltage();
+  ADCSRA = bk;
+#if IS_L3V7
+  updateRegister(I2C_POWER_MODE, vin < VCODE(415) ? 2 : 0);   // below 4.15V (4.35V with the default calibration +0.20V)
+#else
+  updateRegister(I2C_POWER_MODE, (vin > VCODE(525)) ? 1 : 0);  // above 5.25V
 #endif
+  return vin + VCODE(getAdjustValue(I2C_CONF_ADJ_VIN));
 }
 
 
@@ -558,12 +667,11 @@ byte detectLowVoltage() {
     return 0;
   }
   if (powerIsOn && systemIsUp 
-      && (i2cReg[I2C_POWER_MODE] != 0 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
+      && (i2cReg[I2C_POWER_MODE] != 0 || POWER_MODE_IGNORED)
       && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
       && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
-    float vin = getInputVoltage();
-    float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
-    if (vin < vlow) {  // input voltage is below the low voltage threshold
+    int vin = getInputVoltage();
+    if (vin < VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {  // input voltage is below the low voltage threshold
       lowVoltageCacheInteger = i2cReg[I2C_VOLTAGE_IN_I];
       lowVoltageCacheDecimal = i2cReg[I2C_VOLTAGE_IN_D];
       updateRegister(I2C_LV_SHUTDOWN, 1);
@@ -578,77 +686,59 @@ byte detectLowVoltage() {
 }
 
 
-// get input voltage, will return cached low voltage values if that exists
-float getInputVoltage() {
+// get input voltage (as a voltage code), will return cached low voltage values if that exists
+int getInputVoltage() {
   if (lowVoltageCacheInteger == 0 && lowVoltageCacheDecimal == 0) {
-    float v = getInputVoltageWithoutUpdateReg();
-    updateRegister(I2C_VOLTAGE_IN_I, getIntegerPart(v));
-    updateRegister(I2C_VOLTAGE_IN_D, getDecimalPart(v));
+    int v = getInputVoltageWithoutUpdateReg();
+    updateValueRegisters(I2C_VOLTAGE_IN_I, v >> 1);   // code / 2 = value in 10mV, rounded down
     return v;
   } else {
-    return (float)lowVoltageCacheInteger + ((float)lowVoltageCacheDecimal) / 100;
+    return VCODE(lowVoltageCacheInteger * 100 + lowVoltageCacheDecimal);
   }
 }
 
 
-// get input voltage, without caching and do not update the register
-float getInputVoltageWithoutUpdateReg() {
-  float v = getAdcVoltageAtPin(PIN_VIN);
-  v += getAdjustValue(I2C_CONF_ADJ_VIN);
-  return v;
+// get input voltage (as a voltage code), without caching and do not update the register
+int getInputVoltageWithoutUpdateReg() {
+  return getRawInputVoltage() + VCODE(getAdjustValue(I2C_CONF_ADJ_VIN));
 }
 #else
-// get input voltage
-float getInputVoltage() {
+// get input voltage (as a voltage code), will return cached low voltage values if that exists
+int getInputVoltage() {
   if (lowVoltageCacheInteger == 0) {
-    float v = getAdcVoltageAtPin(PIN_VIN);
-    v += getAdjustValue(I2C_CONF_ADJ_VIN);
-    updateRegister(I2C_VOLTAGE_IN_I, getIntegerPart(v));
-    updateRegister(I2C_VOLTAGE_IN_D, getDecimalPart(v));
+    int v = getRawInputVoltage() + VCODE(getAdjustValue(I2C_CONF_ADJ_VIN));
+    updateValueRegisters(I2C_VOLTAGE_IN_I, v >> 1);   // code / 2 = value in 10mV, rounded down
     return v;
   } else {
-    return (float)lowVoltageCacheInteger + ((float)lowVoltageCacheDecimal) / 100;
+    return VCODE(lowVoltageCacheInteger * 100 + lowVoltageCacheDecimal);
   }
 }
 #endif
 
 
-// get output voltage
-float getOutputVoltage() {
-  float v = getAdcVoltageAtPin(PIN_VOUT);
-  float vk = getCathVoltage();
-  v = v - vk + getAdjustValue(I2C_CONF_ADJ_VOUT);
-  updateRegister(I2C_VOLTAGE_OUT_I, getIntegerPart(v));
-  updateRegister(I2C_VOLTAGE_OUT_D, getDecimalPart(v));
-  return v;
+// get output voltage and update the registers
+// Vout = VOUT - VK, in 10mV: adcVout * 190/31 - adcVk * 110/1023 = adcVout * 6 + (adcVout * 12 - adcVk * 10) / 93
+void getOutputVoltage() {
+  unsigned int vout = analogRead(PIN_VOUT);
+  unsigned int vk = analogRead(PIN_VK);
+  // adding 10323 (= 93 * 111) keeps the dividend positive, so the division rounds down
+  int v = vout * 6 + (vout * 12 + 10323 - vk * 10) / 93 - 111 + getAdjustValue(I2C_CONF_ADJ_VOUT);
+  updateValueRegisters(I2C_VOLTAGE_OUT_I, v);
 }
 
 
-// get output current
-float getOutputCurrent() {
-  float v = getCathVoltage();
-  float i = v / 0.05 + getAdjustValue(I2C_CONF_ADJ_IOUT);
-  updateRegister(I2C_CURRENT_OUT_I, getIntegerPart(i));
-  updateRegister(I2C_CURRENT_OUT_D, getDecimalPart(i));
-  return i;
+// get output current and update the registers
+// Iout = VK / 0.05ohm, in 10mA: adcVk * 1.1/1023 / 0.05 * 100 = adcVk * 200/93 = adcVk * 2 + adcVk * 14/93
+void getOutputCurrent() {
+  unsigned int vk = analogRead(PIN_VK);
+  int i = vk * 2 + vk * 14 / 93 + getAdjustValue(I2C_CONF_ADJ_IOUT);
+  updateValueRegisters(I2C_CURRENT_OUT_I, i);
 }
 
 
 // get temperature
 char getTemperature() {
   return readFromDevice(ADDRESS_LM75B, I2C_LM75B_TEMPERATURE - I2C_LM75B_TEMPERATURE);
-}
-
-
-// get integer part of given number
-byte getIntegerPart(float v) {
-  return (byte)v;  
-}
-
-
-// get decimal part of given number
-byte getDecimalPart(float v) {
-  return (byte)((v - getIntegerPart(v)) * 100);
 }
 
 
@@ -670,6 +760,8 @@ unsigned int getPowerCutPreloadTimer(boolean reset) {
 
 // receives a sequence of start|address|direction bit from i2c master
 boolean addressEvent(uint16_t slaveAddress, uint8_t startCount) {
+  i2cActive = true;
+  i2cActiveTicks = 0;
   if (startCount > 0 && TinyWireS.available()) {
     i2cIndex = TinyWireS.read();
   }
@@ -677,8 +769,17 @@ boolean addressEvent(uint16_t slaveAddress, uint8_t startCount) {
 }
 
 
+// stop condition after the master read from this device
+void stopEvent() {
+  i2cActive = false;
+}
+
+
 // receives a sequence of data from i2c master (master writes to this device)
 void receiveEvent(int count) {
+  byte prevSite = currentSite;
+  currentSite = SITE_I2C_RECEIVE;
+
   if (TinyWireS.available()) {
     i2cIndex = TinyWireS.read();
     if (i2cIndex >= I2C_LM75B_TEMPERATURE && i2cIndex <= I2C_LM75B_TOS) {  // mapped to LM75B's register
@@ -711,18 +812,25 @@ void receiveEvent(int count) {
 
         // if RTC offset value is changed, immediately update to RTC
         if (i2cIndex == I2C_CONF_RTC_OFFSET) {
-          updateRegister(I2C_RTC_OFFSET, i2cReg[I2C_CONF_RTC_OFFSET]);
           writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &i2cReg[I2C_CONF_RTC_OFFSET], 1);
         }
       }
     }
   }
+
+  i2cActive = false;  // called at the stop condition
+  currentSite = prevSite;
 }
 
 
 // i2c master requests data from this device (master reads from this device)
 void requestEvent() {
-  float v = 0.0;
+  byte prevSite = currentSite;
+  currentSite = SITE_I2C_REQUEST;
+
+  // the ADC is off while sleeping (I2C wakes the MCU up): turn it on for the measurement and restore it
+  byte bk = ADCSRA;
+  ADCSRA |= _BV(ADEN);
   switch (i2cIndex) {
     case I2C_VOLTAGE_IN_I:
       getInputVoltage();
@@ -737,6 +845,7 @@ void requestEvent() {
       updatePowerMode();
       break;
   }
+  ADCSRA = bk;
 
   if (i2cIndex >= I2C_LM75B_TEMPERATURE && i2cIndex <= I2C_LM75B_TOS) {  // mapped to LM75B's register
     softWireMaster.beginTransmission(ADDRESS_LM75B);
@@ -759,12 +868,24 @@ void requestEvent() {
   } else {
     TinyWireS.write(i2cReg[i2cIndex]);  // direct i2c register
   }
+
+  currentSite = prevSite;
 }
 
 
 // watchdog interrupt routine
 ISR (WDT_vect) {
+  byte prevSite = currentSite;
+
+  watchdogTicked = true;
+
+  // the stop condition of an I2C transaction was missed (e.g. bus error): give up waiting for it
+  if (i2cActive && ++i2cActiveTicks >= 2) {
+    i2cActive = false;
+  }
+
   // turn off white LED after delay
+  currentSite = SITE_WDT_LED;
   ledUpTime++;
   if (ledUpTime == 3) {
     ledUpTime = 0;
@@ -773,17 +894,20 @@ ISR (WDT_vect) {
 
 #if IS_L3V7
   // update power mode
+  currentSite = SITE_WDT_POWER_MODE;
   if (powerIsOn) {
     updatePowerMode();
   }
 
   // detect low voltage
+  currentSite = SITE_WDT_LOW_VOLTAGE;
   if (skipLowVoltageDetectCount < 255) {
     skipLowVoltageDetectCount ++;
   }
   detectLowVoltage();
 #else
   // process low voltage
+  currentSite = SITE_WDT_LOW_VOLTAGE;
   if (skipLowVoltageDetectCount < 255) {
     skipLowVoltageDetectCount ++;
   }
@@ -791,15 +915,20 @@ ISR (WDT_vect) {
 #endif
 
   // handle temperature related actions
+  currentSite = SITE_WDT_TEMPERATURE;
   handleTemperatureActtonsIfNeeded();
 
   // process RTC alarms
+  currentSite = SITE_WDT_ALARM;
+  saveLowVoltageFlagIfDue();
   processAlarmIfNeeded();
 
   // adjust RTC
+  currentSite = SITE_WDT_ADJUST_RTC;
   adjustRTCIfNeeded();
 
   // process delayed Alarm1 (startup)
+  currentSite = SITE_WDT_DELAYED_ALARM1;
   if (!powerIsOn && alarm1Delayed > 0) {
     alarm1Delayed ++;
     if (alarm1Delayed == 4) {
@@ -808,12 +937,20 @@ ISR (WDT_vect) {
       emulateButtonClick();
     }
   }
+
+  currentSite = prevSite;
+
+  // completed: allow the next interrupt (otherwise the next time-out resets the MCU)
+  WDTCSR = WATCHDOG_CONFIG;
 }
 
 
 // pin state change interrupt routine for PCINT0_vect (PCINT0~7) 
 ISR (PCINT0_vect) {
-  if (digitalRead(PIN_TX_UP) == 1) {
+  byte prevSite = currentSite;
+  currentSite = SITE_TXD;
+
+  if (PINA & _BV(BIT_TX_UP)) {
     if (!listenToTxd) {
       // start listen to TXD pin;
       listenToTxd = true;
@@ -828,19 +965,25 @@ ISR (PCINT0_vect) {
      TCNT1 = getPowerCutPreloadTimer(true);
     }
   }
+
+  currentSite = prevSite;
 }
 
 
 // pin state change interrupt routine for PCINT1_vect (PCINT8~15)
 ISR (PCINT1_vect) {
-  byte button = digitalRead(PIN_BUTTON);
-  byte systemUp = digitalRead(PIN_SYS_UP);
+  byte prevSite = currentSite;
+  currentSite = SITE_BUTTON_SYS_UP;
+
+  byte button = (PINB & _BV(BIT_BUTTON)) ? 1 : 0;
+  byte systemUp = (PINB & _BV(BIT_SYS_UP)) ? 1 : 0;
 
   if (button != lastButton) {
     if (button == 0) {   // button is pressed, PCINT9
-      // restore from emulated button clicking
-      digitalWrite(PIN_BUTTON, 1);
-      pinMode(PIN_BUTTON, INPUT_PULLUP);
+      // restore from emulated button clicking: input with pull-up
+      PORTB |= _BV(BIT_BUTTON);
+      DDRB &= ~_BV(BIT_BUTTON);
+      PUEB |= _BV(BIT_BUTTON);
       
       // turn on the white LED
       ledOn();
@@ -879,21 +1022,28 @@ ISR (PCINT1_vect) {
 
   lastButton = button;
   lastSystemUp = systemUp;
+
+  currentSite = prevSite;
 }
 
 
 // timer1 overflow interrupt routine
 ISR (TIM1_OVF_vect) {
+  byte prevSite = currentSite;
+  currentSite = SITE_TIMER1;
+
   if (powerCutDelay == 0) {
     // cut the power after delay
     TCNT1 = getPowerCutPreloadTimer(true);
     forcePowerCutIfNeeded();
     if (turningOff) {
-      if (turnOffFromTXD && digitalRead(PIN_TX_UP) == 1) {  // if it is rebooting
+      if (turnOffFromTXD && (PINA & _BV(BIT_TX_UP))) {  // if it is rebooting
         turningOff = false;
+        turnOffFromTXD = false;
         updateRegister(I2C_ACTION_REASON, REASON_REBOOT);
         ledOn();
       } else {  // cut the power and enter sleep
+        i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_SHUTDOWN;
         cutPower();
         sleep();
       }
@@ -902,13 +1052,17 @@ ISR (TIM1_OVF_vect) {
     TCNT1 = getPowerCutPreloadTimer(false);
     forcePowerCutIfNeeded();
   }
+
+  currentSite = prevSite;
 }
 
 
 // update I2C register and save to EEPROM
+// the measured values (registers 1-6) are not saved: they change all the time and would wear out the EEPROM,
+// and they are measured again when the integer part register is read
 void updateRegister(byte index, byte value) {
   i2cReg[index] = value;
-  if (index < I2C_REG_COUNT) {
+  if (index > I2C_CURRENT_OUT_D && index < I2C_REG_COUNT) {
     EEPROM.update(index, value);
   }
 }
@@ -917,19 +1071,20 @@ void updateRegister(byte index, byte value) {
 // emulate button clicking
 void emulateButtonClick() {
   isButtonClickEmulated = true;
-  pinMode(PIN_BUTTON, OUTPUT);
-  digitalWrite(PIN_BUTTON, 0);
+  PUEB &= ~_BV(BIT_BUTTON);                 // output low
+  DDRB |= _BV(BIT_BUTTON);
+  PORTB &= ~_BV(BIT_BUTTON);
 }
 
 
-// temporarily turn on ADC to get input voltage 
-float turnOnAdcAndGetInputVoltage() {
+// temporarily turn on ADC to get input voltage (as a voltage code)
+int turnOnAdcAndGetInputVoltage() {
   byte bk = ADCSRA;
   ADCSRA |= _BV(ADEN);
 #if IS_L3V7
-  float vin = getInputVoltageWithoutUpdateReg();
+  int vin = getInputVoltageWithoutUpdateReg();
 #else
-  float vin = getInputVoltage();
+  int vin = getInputVoltage();
 #endif
   ADCSRA = bk;
   return vin;
@@ -938,33 +1093,48 @@ float turnOnAdcAndGetInputVoltage() {
 
 // check wether alarm can be triggered
 boolean canTriggerAlarm() {
-  if (powerIsOn || i2cReg[I2C_POWER_MODE] == 0) {
+  // in power mode 0 the input voltage is not checked, unless I2C_CONF_IGNORE_POWER_MODE is set and honored (as for
+  // low voltage shutdown and recovery)
+  if (powerIsOn || (i2cReg[I2C_POWER_MODE] == 0 && !POWER_MODE_IGNORED)) {
     return true;
   }
-  float vin = turnOnAdcAndGetInputVoltage();
-  float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
+  int vin = turnOnAdcAndGetInputVoltage();
+  int vlow = VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10);
+  // below the threshold: vin < vlow; recovered: vin >= vrec (as in the low voltage detection and the sleep loop)
   if (i2cReg[I2C_LV_SHUTDOWN] == 1) {
 #if IS_L3V7
-    if (vin > vlow) {
+    if (vin >= vlow) {
       return true;
     }
 #else
-    if (vin > vlow) {
-      float vrec = ((float)i2cReg[I2C_CONF_RECOVERY_VOLTAGE]) / 10;
-      if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255 || vin > vrec) {
+    if (vin >= vlow) {
+      int vrec = VCODE(i2cReg[I2C_CONF_RECOVERY_VOLTAGE] * 10);
+      if (i2cReg[I2C_CONF_RECOVERY_VOLTAGE] == 255 || vin >= vrec) {
         return true;
       }
     }
 #endif
   } else {
-    if (vin > vlow || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255) {
+    if (vin >= vlow || i2cReg[I2C_CONF_LOW_VOLTAGE] == 255) {
       return true;
     } else {
-      // this will update the I2C_LV_SHUTDOWN flag when Vin drop under Vlow after shutdown
-      updateRegister(I2C_LV_SHUTDOWN, 1);
+      // Vin dropped under Vlow after shutdown: set the flag now, and save it to EEPROM later
+      i2cReg[I2C_LV_SHUTDOWN] = 1;
+      lvFlagSaveCountdown = LV_FLAG_SAVE_DELAY;
     }
   }
   return false;
+}
+
+
+// save the low-voltage flag set by canTriggerAlarm() to EEPROM, if it is still set when the delay ends
+void saveLowVoltageFlagIfDue() {
+  if (lvFlagSaveCountdown > 0) {
+    lvFlagSaveCountdown --;
+    if (lvFlagSaveCountdown == 0 && i2cReg[I2C_LV_SHUTDOWN] == 1) {
+      updateRegister(I2C_LV_SHUTDOWN, 1);
+    }
+  }
 }
 
 
@@ -1083,12 +1253,11 @@ void processLowVoltageIfNeeded() {
   }
   // if input voltage is not fixed 5V, detect low voltage
   if (powerIsOn && systemIsUp 
-      && (i2cReg[I2C_POWER_MODE] == 1 || i2cReg[I2C_CONF_IGNORE_POWER_MODE] == 1)
+      && (i2cReg[I2C_POWER_MODE] == 1 || POWER_MODE_IGNORED)
       && (i2cReg[I2C_LV_SHUTDOWN] == 0 || i2cReg[I2C_CONF_IGNORE_LV_SHUTDOWN] == 1)
       && i2cReg[I2C_CONF_LOW_VOLTAGE] != 255) {
-    float vin = getInputVoltage();
-    float vlow = ((float)i2cReg[I2C_CONF_LOW_VOLTAGE]) / 10;
-    if (vin < vlow) {  // input voltage is below the low voltage threshold
+    int vin = getInputVoltage();
+    if (vin < VCODE(i2cReg[I2C_CONF_LOW_VOLTAGE] * 10)) {  // input voltage is below the low voltage threshold
       lowVoltageCacheInteger = i2cReg[I2C_VOLTAGE_IN_I];
       lowVoltageCacheDecimal = i2cReg[I2C_VOLTAGE_IN_D];
       updateRegister(I2C_LV_SHUTDOWN, 1);
@@ -1156,8 +1325,9 @@ long getTimestamp(byte date, byte hours, byte minutes, byte seconds) {
 
 // force power cut, if button is pressed and hold for a few seconds
 void forcePowerCutIfNeeded() {
- if (buttonPressed && digitalRead(PIN_BUTTON) == 0) {
+ if (buttonPressed && !(PINB & _BV(BIT_BUTTON))) {
     systemIsUp = false;
+    i2cReg[I2C_POWER_CUT_REASON] = CUT_REASON_FORCED;
     cutPower();
     sleep();
   }
@@ -1173,12 +1343,14 @@ void adjustRTCIfNeeded() {
     if (i2cReg[I2C_CONF_RTC_ENABLE_TC] == 1) {
       char t = getTemperature();
       char adj = 0;
+      // same results as the previous floating-point formulas (rounded toward zero):
+      //   t < 26:       (t - 26) * 0.126728111 = -(26 - t) * 55 / 434
+      //   32 < t <= 42: (t - 32) * -0.092165899 is between -0.93 and -0.09, always rounded to 0
+      //   t > 42:       -0.921658986 + (t - 42) * -0.276497696 = -(200 + (t - 42) * 60) / 217
       if (t < 26) {
-        adj = (t - 26) * 0.126728111f;
-      } else if (t > 32 && t <= 42) {
-        adj = (t - 32) * -0.092165899f;
+        adj = -(char)((unsigned int)(26 - t) * 55 / 434);
       } else if (t > 42) {
-        adj = -0.921658986f + (t - 42) * -0.276497696f;
+        adj = -(char)((200 + (unsigned int)(t - 42) * 60) / 217);
       }
       byte data = value2Offset(offset2Value(i2cReg[I2C_CONF_RTC_OFFSET]) + adj);
       writeToDevice(ADDRESS_RTC, I2C_RTC_OFFSET - I2C_RTC_CTRL1, &data, 1);

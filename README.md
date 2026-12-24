@@ -43,7 +43,7 @@ All three boards share the same source code; the board is selected at compile ti
 
 #### Compile with build.sh (macOS / Linux)
 
-`Firmware/build.sh` builds the firmware for all three boards in one run. It requires Arduino IDE 1.8.x (for `arduino-builder`), ATTinyCore 1.5.2 and python3.
+`Firmware/build.sh` builds the firmware for all three boards in one run. It requires Arduino IDE 1.8.x (for `arduino-builder`) and ATTinyCore 1.5.2.
 
     cd Firmware
     ./build.sh
