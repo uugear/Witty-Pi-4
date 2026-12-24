@@ -228,12 +228,15 @@ get_sys_timestamp()
   echo $(date +%s)
 }
 
-# prints 1 if RTC has bad time (year 0), otherwise 0; prints nothing and returns 1 if RTC can not be read
+# prints 1 if RTC has bad time (year 0, or its oscillator has stopped), otherwise 0;
+# prints nothing and returns 1 if RTC can not be read
 rtc_has_bad_time()
 {
-  local year
+  local sec year
+  sec=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_SECONDS) || return 1
   year=$(i2c_read ${I2C_BUS} $I2C_MC_ADDRESS $I2C_RTC_YEARS) || return 1
-  if [[ $year -eq 0 ]]; then
+  # RTC sets bit 7 of the seconds register when its oscillator stops, writing the time clears it
+  if [[ $year -eq 0 ]] || (( sec & 0x80 )); then
     echo 1
   else
     echo 0
